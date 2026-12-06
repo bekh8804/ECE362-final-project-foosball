@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include "console.h"
+#include "console_spi.h"
 #include <string.h>
 #include "pico/stdlib.h"
 #include "hardware/uart.h"
@@ -16,29 +17,33 @@
 #include "hardware/structs/adc.h"
 #endif
 
+#include "Foosball.h"
+#include "Delivery.h"
 #include "asteroid.h"
 #include "screen.h"
 #include "input.h"
+#include "pwm.h"
+
 
 //////////////////////////////////////////////////////////////////////////////
 // I/O PINS
-#define BT1_PIN 16 // 19
-#define BT2_PIN 17 // 18
-#define BT3_PIN 18 // 16
-#define BT4_PIN 19 // 17
+#define BT1_PIN 19 // 19
+#define BT2_PIN 18 // 18
+#define BT3_PIN 16 // 16
+#define BT4_PIN 17 // 17
 
 #define UART_ID uart1
 #define UART_BAUD 115200
 #define UART_TX_PIN 4
 #define UART_RX_PIN 5
 
-#define JOY_X_PIN 28
-#define JOY_Y_PIN 29
-#define JOY_SW_PIN 20
+#define JOY_X_PIN 42 //28
+#define JOY_Y_PIN 43 //29
+#define JOY_SW_PIN 39 //20
 
 #define POT1_PIN 26
 #define POT2_PIN 27
-#define BUTTON_EDGE GPIO_IRQ_EDGE_FALL
+#define BUTTON_EDGE GPIO_IRQ_EDGE_RISE
 #define ANALOG_PERIOD_US 5000u
 
 #define DEADZONE_ENTER 200
@@ -89,28 +94,21 @@ typedef enum {
     ANALOG_RELEASE
 } AnalogEvent;
 
-typedef enum {
-    ROLE_NONE,
-    ROLE_HOST,
-    ROLE_CLIENT
-} MultiplayerRole;
-
-MultiplayerRole role = ROLE_NONE;
-
 // Constants
 const char *gameList[NUM_GAMES] = {
     "Asteroid",
-    "Tetris",
+    "Delivery Dash",
     "Foosball"
 };
 
 // Global Var
+void lcd_pc_service(void);
 void printMenu();
 void menu_select_up();
 void menu_select_down();
 void selector_update(int button);
 
-enum Screen screen = MAIN_MENU;
+enum Screen screen = SELECTOR;
 
 // Menu Selector
 volatile int lastPressed = 0;
@@ -120,6 +118,7 @@ const char** menuList;
 
 // Input Potentiometers/Joystick
 static volatile uint16_t adcValues[4];
+
 static volatile int analogDelta[4];
 static volatile uint8_t analogEventMask = 0;
 static volatile uint8_t analogReleaseMask = 0;
@@ -162,6 +161,20 @@ static void game_alarm_isr(uint alarm_num)
     );
 }
 
+bool button_pressed(int button)
+{
+    switch (button)
+    {
+        case 1: return gpio_get(BT1_PIN);
+        case 2: return gpio_get(BT2_PIN);
+        case 3: return gpio_get(BT3_PIN);
+        case 4: return gpio_get(BT4_PIN);
+        case 5: return !gpio_get(JOY_SW_PIN);
+
+        default: return false;
+    }
+}
+
 static void game_timer_init(void)
 {
     gameAlarm = hardware_alarm_claim_unused(true);
@@ -182,59 +195,6 @@ static void game_timer_init(void)
     );
 }
 
-static uint32_t game_get_ticks(void)
-{
-    uint32_t irq_state =
-        save_and_disable_interrupts();
-
-    uint32_t ticks = pendingGameTicks;
-    pendingGameTicks = 0;
-
-    restore_interrupts(irq_state);
-
-    return ticks;
-}
-
-// TETRIS
-void tetris_init()
-{
-    screen = TETRIS_MENU;
-    printf("You are playing Tetris\n");
-}
-
-// FOOSBALL
-void foosball_init()
-{
-    screen = FOOSBALL_LOBBY;
-    role = ROLE_HOST;
-
-    printf("Connect 2P controller to start playing Foosball\n");
-}
-
-void foosball_start()
-{
-    if(role != ROLE_HOST || screen != FOOSBALL_MENU)
-        return;
-
-    uart_putc_raw(UART_ID, UART_START_GAME);
-    screen = FOOSBALL_GAME;
-}
-
-void foosball_game_init()
-{
-    printf("Foosball game started!\n");
-
-    if(role == ROLE_HOST)
-        printf("You are Player 1 (Host)\n");
-    else
-        printf("You are Player 2 (Client)\n");
-}
-
-void foosball_game_update()
-{
-    // TODO
-}
-
 // PUSH BUTTONS
 void pb_init()
 {
@@ -250,11 +210,11 @@ void pb_init()
 
     gpio_init(JOY_SW_PIN);
     gpio_set_dir(JOY_SW_PIN, GPIO_IN);
-    gpio_pull_up(JOY_SW_PIN);
-    gpio_pull_up(BT1_PIN);
-    gpio_pull_up(BT2_PIN);
-    gpio_pull_up(BT3_PIN);
-    gpio_pull_up(BT4_PIN);
+    //gpio_pull_up(JOY_SW_PIN);
+    //gpio_pull_up(BT1_PIN);
+    //gpio_pull_up(BT2_PIN);
+    //gpio_pull_up(BT3_PIN);
+    //gpio_pull_up(BT4_PIN);
 }
 
 void pb_isr(uint gpio, uint32_t events)
@@ -297,6 +257,16 @@ void pb_irq_init()
 
 // JOYSTICK AND POTENTIOMETERS
 // Runs in interrupt context: publish state/events, never draw or block.
+uint16_t pot_read(int pot)
+{
+    if (pot < 1 || pot > 4)
+        return 0;
+
+    uint32_t raw = adcValues[pot - 1] & 0x0FFFu;
+
+    return (uint16_t)((raw * 10000u + 2047u) / 4095u);
+}
+
 void analog_callback(int channel, int value, AnalogEvent event)
 {
     analogDelta[channel] = value;
@@ -304,6 +274,7 @@ void analog_callback(int channel, int value, AnalogEvent event)
     {
         // When joystick exits the deadzone
         analogEventMask |= (1u << channel);
+        /*
         if (channel == 3 && screen == SELECTOR)
         {
             if (value > 0)
@@ -315,6 +286,7 @@ void analog_callback(int channel, int value, AnalogEvent event)
                 selector_update(1);
             }
         }
+        */
     }
     else if (event == ANALOG_RELEASE)
     {
@@ -411,89 +383,13 @@ AnalogInput analog_get_input(void)
     return input;
 }
 
-// UART
-void uart_process_message(uint8_t msg)
-{
-    switch(msg)
-    {
-        case UART_HOST_REQUEST:
-            // Accept automatically while in the game selector
-            if((screen == SELECTOR || screen == MAIN_MENU)
-               && role == ROLE_NONE)
-            {
-                role = ROLE_CLIENT;
-                screen = FOOSBALL_LOBBY;
-
-                uart_putc_raw(UART_ID, UART_JOIN_ACK);
-                printf("Joined Foosball as Player 2!\n");
-            }
-            else if(screen == FOOSBALL_LOBBY &&
-                    role == ROLE_CLIENT)
-            {
-                // Resend acknowledgement if host is still waiting
-                uart_putc_raw(UART_ID, UART_JOIN_ACK);
-            }
-            break;
-
-        case UART_JOIN_ACK:
-            if(screen == FOOSBALL_LOBBY &&
-               role == ROLE_HOST)
-            {
-                screen = FOOSBALL_MENU;
-                printf("Player 2 connected!\n");
-                printf("Press BT4 to start Foosball.\n");
-            }
-            break;
-
-        case UART_START_GAME:
-            if(screen == FOOSBALL_LOBBY &&
-               role == ROLE_CLIENT)
-            {
-                screen = FOOSBALL_GAME;
-            }
-            break;
-    }
-}
-
-void uart_service()
-{
-    uint32_t now = to_ms_since_boot(get_absolute_time());
-
-    // Host periodically requests a connection
-    if(screen == FOOSBALL_LOBBY && role == ROLE_HOST)
-    {
-        if(now - lastUARTSend >= UART_HELLO_INTERVAL)
-        {
-            uart_putc_raw(UART_ID, UART_HOST_REQUEST);
-            lastUARTSend = now;
-        }
-    }
-
-    // Handle incoming UART messages
-    while(uart_is_readable(UART_ID))
-    {
-        uint8_t msg = uart_getc(UART_ID);
-        uart_process_message(msg);
-    }
-}
-
-void game_uart_init()
-{
-    gpio_set_function(UART_TX_PIN, GPIO_FUNC_UART);
-    gpio_set_function(UART_RX_PIN, GPIO_FUNC_UART);
-
-    uart_init(UART_ID, UART_BAUD);
-
-    uart_set_format(UART_ID, 8, 1, UART_PARITY_NONE);
-    uart_set_fifo_enabled(UART_ID, true);
-}
-
 // UTILITIES
 void menu_select_down()
 {
     if(screen != SELECTOR) return;
     if(menuCurrentSelect >= menuLength) return;
     menuCurrentSelect++;
+    audio_foosball_cue(AUDIO_FB_CLICK);
 }
 
 void menu_select_up()
@@ -501,6 +397,7 @@ void menu_select_up()
     if(screen != SELECTOR) return;
     if(menuCurrentSelect <= 1) return;
     menuCurrentSelect--;
+    audio_foosball_cue(AUDIO_FB_CLICK);
 }
 
 void printMenu()
@@ -572,6 +469,9 @@ void selectorMenu(const char **list, int listLength)
 
 void selector_update(int button)
 {
+    // Ignore queued selector input once a game has been opened.
+    if (screen != SELECTOR) return;
+
     if(button == 1)
     {
         menu_select_up();
@@ -584,6 +484,7 @@ void selector_update(int button)
     }
     else if(button == 4 || button == 5)
     {
+        uint32_t now_ms = (uint32_t)(time_us_64() / 1000);
         switch(menuCurrentSelect)
         {
             case 1:
@@ -591,39 +492,85 @@ void selector_update(int button)
                 break;
 
             case 2:
-                tetris_init();
+                screen = DELIVERY_MENU;
+                delivery_init(now_ms);
+                audio_music_start_delivery();
                 break;
 
             case 3:
-                foosball_init();
+                screen = FOOSBALL_MENU;
+                foosball_init(now_ms);
                 break;
+
+            default:
+                return;
         }
+
+        // Play after game initialization, which may start a new music track.
+        audio_foosball_cue(AUDIO_FB_READY);
     }
 }
+
+
+// SCREEN TESTER
+/*
+int main(void)
+{
+    stdio_init_all();
+    sleep_ms(1000);
+
+    printf("Starting LCD init\n");
+
+    lcd_init();
+
+    printf("LCD init complete\n");
+
+    while (true)
+    {
+        lcd_clear(0xF800); // Red
+        lcd_update();
+        printf("RED\n");
+        sleep_ms(1000);
+
+        lcd_clear(0x07E0); // Green
+        lcd_update();
+        printf("GREEN\n");
+        sleep_ms(1000);
+
+        lcd_clear(0x001F); // Blue
+        lcd_update();
+        printf("BLUE\n");
+        sleep_ms(1000);
+    }
+}
+*/
 
 int main()
 {
     stdio_init_all();
+    lcd_init();
     pb_init();
     pb_irq_init();
     game_uart_init();
     analog_init();
     game_timer_init();
+    audio_init();
 
-    printf("Welcome to ");
+    //printf("Welcome to ");
     sleep_ms(800);
-    printf("HaithamPlayer420!\n");
+    //printf("HaithamPlayer420!\n");
     sleep_ms(800);
-    printf("Please select the game you wish to play today.\n");
+    //printf("Please select the game you wish to play today.\n");
 
     // Initialize game selector
     selectorMenu(gameList, NUM_GAMES);
 
     enum Screen previousScreen = screen;
-
+    uint64_t lastGameUpdate = time_us_64();
     while(true)
     {
-        uart_service();
+        uint32_t now_ms = (uint32_t)(time_us_64() / 1000);
+        lcd_pc_service();
 
         // Screen transitions
         if(screen != previousScreen)
@@ -634,10 +581,6 @@ int main()
             {
                 case SELECTOR:
                     selectorMenu(gameList, NUM_GAMES);
-                    break;
-
-                case FOOSBALL_GAME:
-                    foosball_game_init();
                     break;
 
                 default:
@@ -662,8 +605,16 @@ int main()
         {
             case SELECTOR:
                 if(button > 0)
-                    selector_update(button);
-                break;
+                selector_update(button);
+
+            if(analog.activated & (1u << 3))
+            {
+                if(analog.delta[3] > 0)
+                    selector_update(2);
+                else if(analog.delta[3] < 0)
+                    selector_update(1);
+            }
+            break;
 
             case ASTEROID_MENU:
                 if(button > 0)
@@ -676,39 +627,40 @@ int main()
                 break;
 
             case ASTEROID_GAME:
-                // TODO asteroid game update
-                asteroid_game_update(button, analog, GAME_DT);
+            {
+                uint64_t now = time_us_64();
+
+                float dt = (now - lastGameUpdate) / 1000000.0f;
+                lastGameUpdate = now;
+
+                // Prevent enormous physics steps after a stall.
+                if (dt > 0.05f)
+                    dt = 0.05f;
+
+                asteroid_game_update(button, analog, dt);
                 break;
-            
+            }
+                        
             case ASTEROID_GAME_OVER:
                 // TODO asteroid game update
-                asteroid_game_over_update(button);
+                if(button > 0)
+                    asteroid_game_over_update(button);
                 break;
 
-            case TETRIS_MENU:
-                // TODO Tetris menu
+            case DELIVERY_MENU:
+                if (delivery_update(now_ms))
+                {
+                    audio_music_stop();
+                    screen = SELECTOR;
+                    // The screen-transition handler redraws the selector.
+                }
                 break;
-
-            case TETRIS_GAME:
-                // TODO Tetris update
-                break;
-
-            case FOOSBALL_LOBBY:
-                // Host waits for JOIN_ACK
-                // Client waits for START_GAME
-                break;
-
             case FOOSBALL_MENU:
-                // Only host can start
-                if(button == 4)
-                    foosball_start();
-                break;
-
-            case FOOSBALL_GAME:
-                foosball_game_update();
-                break;
-
-            default:
+                if (foosball_update(now_ms))
+                {
+                    screen = SELECTOR;
+                    // Redraw your selector here if needed.
+                }
                 break;
         }
 

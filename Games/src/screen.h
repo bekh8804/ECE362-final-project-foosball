@@ -2,7 +2,6 @@
 #define SCREEN_H
 
 enum Screen {
-    MAIN_MENU,
     SELECTOR,
 
     ASTEROID_MENU,
@@ -10,12 +9,9 @@ enum Screen {
     ASTEROID_GAME,
     ASTEROID_GAME_OVER,
 
-    TETRIS_MENU,
-    TETRIS_GAME,
-
-    FOOSBALL_LOBBY,
     FOOSBALL_MENU,
-    FOOSBALL_GAME
+
+    DELIVERY_MENU,
 };
 
 extern enum Screen screen;

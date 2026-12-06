@@ -5,11 +5,7 @@
 #define LCD_WIDTH 320
 #define LCD_HEIGHT 240
 #define RGB565(r,g,b) ((uint16_t)((((r)&248)<<8)|(((g)&252)<<3)|((b)>>3)))
-#define BLACK 0x0000
-#define WHITE 0xffff
-#define RED 0xf800
-#define GREEN 0x07e0
-#define BLUE 0x001f
+
 // Buttons numbered 1 through 5 (5 = joystick push); true when held.
 bool button_pressed(int button);
 // Pot 1 rests at 10000; pot 2 at 0; joystick X/Y (3/4) at 5000.
@@ -38,4 +34,5 @@ void speaker_stop(void);
 bool uart_send(uint8_t byte);
 bool uart_available(void);
 int uart_receive(void); // -1 when empty
+void game_uart_init(void);
 #endif

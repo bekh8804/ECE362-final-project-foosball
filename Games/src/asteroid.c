@@ -8,6 +8,9 @@
 #include "console.h"
 #include "screen.h"
 #include "input.h"
+#include "pwm.h"
+
+
 
 
 #ifndef SCREEN_H
@@ -68,12 +71,20 @@ extern enum Screen screen;
 #define PLAYER_MAX_HP       3
 #define PLAYER_RADIUS       9.0f
 #define PLAYER_INVULN_TIME  2.0f
-#define PLAYER_KNOCKBACK    100.0f
+#define PLAYER_KNOCKBACK    150.0f
 
 #define WAVE_DELAY          2.0f
 #define WAVE_START_COUNT    3
 #define WAVE_MAX_COUNT      8
 #define WAVE_SPEED_GROWTH   0.1f
+#define ASTEROID_SPEED_SCALE 0.75f
+
+// Charged shot fragmentation
+#define MIN_BURST_BULLETS 3
+#define MAX_BURST_BULLETS 12
+#define NORMAL_BULLET_SPEED 250.0f
+#define NORMAL_BULLET_RADIUS 2.0f
+#define NORMAL_BULLET_LIFETIME 1.2f
 
 // GRAPHICS
 #define SHIP_COLOR  0xFFFF
@@ -104,6 +115,7 @@ typedef struct {
     float radius;        // Collision and rendering radius
     float lifetime;      // Remaining lifetime in seconds
     int damage;
+    int burst_count;    // Zero for normal bullets
 
     bool active;
 } Bullet;
@@ -148,6 +160,19 @@ static bool charging = false;
 static int wave = 1;
 static float waveTimer = 0.0f;
 static bool waveComplete = false;
+
+// Asteroid-specific haptic intensity and duration. PWM driver lives in pwm.c.
+static void vibration_charged_shot(VibrationEvent event, float charge)
+{
+    charge = fmaxf(0.0f, fminf(1.0f, charge));
+
+    if (event == VIB_LAUNCH)
+        vibration_play(event, (uint8_t)roundf(40.0f + 35.0f * charge),
+                       (uint32_t)roundf(90.0f + 100.0f * charge));
+    else
+        vibration_play(event, (uint8_t)roundf(55.0f + 45.0f * charge),
+                       (uint32_t)roundf(120.0f + 130.0f * charge));
+}
 
 // UTILITIES
 static Point transform_point(
@@ -216,11 +241,17 @@ static void fill_triangle(
 
 static void fill_circle(int x, int y, int radius, uint16_t color)
 {
-    // Sort vertices by Y coordinate
-    for(int i = -radius; i<=radius; i++){
-        for(int j = -radius; j<=radius; j++){
-            if(i*i + j*j <= radius*radius) lcd_pixel(x+i,y+j,color);
-        }
+    int r2 = radius * radius;
+
+    for (int dy = -radius; dy <= radius; dy++)
+    {
+        int dx = (int)sqrtf((float)(r2 - dy * dy));
+
+        lcd_line(
+            x - dx, y + dy,
+            x + dx, y + dy,
+            color
+        );
     }
 }
 
@@ -345,6 +376,9 @@ void asteroid_menu_update(int button)
     }
     else if (button == 3)
     {
+        audio_set_charge(false, 0);
+        audio_music_stop();
+        vibration_stop();
         screen = SELECTOR;
     }
 }
@@ -363,8 +397,10 @@ void asteroid_controls_update(int button)
 
 void asteroid_init()
 {
+    vibration_init();
+    vibration_stop();
     screen = ASTEROID_MENU;
-    printf("You are playing Asteroid\n");
+    //printf("You are playing Asteroid\n");
 
     asteroid_menu_draw();
     
@@ -511,7 +547,7 @@ static void spawn_asteroid(float x, float y, float radius)
         float speedMultiplier =
             1.0f + WAVE_SPEED_GROWTH * (wave - 1);
 
-        speed *= speedMultiplier;
+        speed *= speedMultiplier * ASTEROID_SPEED_SCALE;
 
         Asteroid *a = &asteroids[i];
 
@@ -617,7 +653,7 @@ static void update_wave(float dt)
         if (waveTimer <= 0.0f)
         {
             // Health Regen
-            if (wave % 5 == 0 && player.health < PLAYER_MAX_HP) player.health++;
+            if (wave % 3 == 0 && player.health < PLAYER_MAX_HP) player.health++;
 
             wave++;
             start_wave();
@@ -634,9 +670,14 @@ static void fire_bullet(float charge)
     float dx = sinf(player.theta);
     float dy = -cosf(player.theta);
 
-    float speed    = 250.0f - 100.0f * charge;
-    float radius   = 2.0f + 8.0f * charge;
-    float lifetime = 1.2f + 1.3f * charge;
+    float speed    = NORMAL_BULLET_SPEED - 100.0f * charge;
+    float radius   = NORMAL_BULLET_RADIUS + 8.0f * charge;
+    float lifetime = NORMAL_BULLET_LIFETIME + 1.3f * charge;
+
+    int burst_count = charge > 0.0f
+        ? MIN_BURST_BULLETS + (int)roundf(
+            (MAX_BURST_BULLETS - MIN_BURST_BULLETS) * charge)
+        : 0;
 
     int damage = (int)roundf(
         1.0f + 11.0f * charge * charge
@@ -657,6 +698,7 @@ static void fire_bullet(float charge)
             .radius = radius,
             .lifetime = lifetime,
             .damage = damage,
+            .burst_count = burst_count,
             .active = true
         };
 
@@ -666,6 +708,10 @@ static void fire_bullet(float charge)
         player.vx -= dx * recoil;
         player.vy -= dy * recoil;
 
+        // Only play a shot if a bullet slot was actually allocated.
+        audio_play_shot((uint8_t)roundf(charge * 255.0f));
+        if (charge > 0.0f)
+            vibration_charged_shot(VIB_LAUNCH, charge);
         return;
     }
 }
@@ -685,8 +731,11 @@ void update_charge(AnalogInput analog, float dt)
 
         chargeTime += dt * pressure;
 
-        if (chargeTime > MAX_CHARGE_TIME)
-            chargeTime = MAX_CHARGE_TIME;
+        chargeTime = fmaxf(0.0f, fminf(MAX_CHARGE_TIME, chargeTime));
+
+        // Update the sustained hum without restarting its oscillator.
+        audio_set_charge(true, (uint8_t)roundf(
+            255.0f * chargeTime / MAX_CHARGE_TIME));
     }
     
     if (analog.released & (1u << POT1_CHANNEL))
@@ -699,6 +748,7 @@ void update_charge(AnalogInput analog, float dt)
         }
         charging = false;
         chargeTime = 0.0f;
+        audio_set_charge(false, 0);
     }
 }
 
@@ -719,6 +769,14 @@ static void destroy_asteroid(int index)
 {
     // Save the original asteroid
     Asteroid a = asteroids[index];
+
+    // Larger rocks give a stronger kick. All three sizes trigger feedback.
+    if (a.radius >= ASTEROID_LARGE_RADIUS)
+        vibration_play(VIB_ASTEROID, 75, 150);
+    else if (a.radius >= ASTEROID_MEDIUM_RADIUS)
+        vibration_play(VIB_ASTEROID, 60, 120);
+    else
+        vibration_play(VIB_ASTEROID, 45, 90);
 
     // Free its array slot
     asteroids[index].active = false;
@@ -761,13 +819,61 @@ static void destroy_asteroid(int index)
     );
 }
 
+// Spawn normal bullets in a radial burst without applying player recoil.
+static void burst_bullet(float x, float y, float radius, int count)
+{
+    if (count <= 0)
+        return;
+
+    // Recover the exact original charge from the projectile radius,
+    // rather than from the rounded fragment count.
+    vibration_charged_shot(VIB_EXPLOSION,
+                           (radius - NORMAL_BULLET_RADIUS) / 8.0f);
+
+    float angle_offset = rand_float(0.0f, 2.0f * PI);
+    float angle_step = 2.0f * PI / count;
+    float spawn_radius = radius + NORMAL_BULLET_RADIUS;
+    int spawned = 0;
+
+    // Reuse inactive slots, never overwrite live bullets.
+    for (int i = 0; i < MAX_BULLETS && spawned < count; i++)
+    {
+        if (bullets[i].active)
+            continue;
+
+        float angle = angle_offset + spawned * angle_step;
+        float dx = cosf(angle);
+        float dy = sinf(angle);
+
+        bullets[i] = (Bullet) {
+            .x = x + dx * spawn_radius,
+            .y = y + dy * spawn_radius,
+            .vx = dx * NORMAL_BULLET_SPEED,
+            .vy = dy * NORMAL_BULLET_SPEED,
+            .radius = NORMAL_BULLET_RADIUS,
+            .lifetime = NORMAL_BULLET_LIFETIME,
+            .damage = 1,
+            .burst_count = 0,
+            .active = true
+        };
+
+        spawned++;
+    }
+}
+
 static void check_bullet_collisions(void)
 {
+    // New fragments must not be collision-tested until the next frame,
+    // regardless of which bullet array slots they occupy.
+    bool active_at_start[MAX_BULLETS];
+    for (int i = 0; i < MAX_BULLETS; i++)
+        active_at_start[i] = bullets[i].active;
+
     for (int i = 0; i < MAX_BULLETS; i++)
     {
         Bullet *b = &bullets[i];
 
-        if (!b->active)
+        if (!active_at_start[i] || !b->active)
             continue;
 
         for (int j = 0; j < MAX_ASTEROIDS; j++)
@@ -781,11 +887,26 @@ static void check_bullet_collisions(void)
                 b->x, b->y, b->radius,
                 a->x, a->y, a->radius))
             {
-                a->health -= b->damage;
+                // Save the impact data before releasing the bullet slot.
+                Bullet impact = *b;
+                a->health -= impact.damage;
                 b->active = false;
 
+                // One explosion sound for a destroyed rock or charged impact.
+                // Read the radius before destroy_asteroid reuses its slot.
+                if (a->health <= 0 || impact.burst_count > 0)
+                {
+                    float size = fmaxf(a->radius / ASTEROID_LARGE_RADIUS,
+                                      impact.burst_count / (float)MAX_BURST_BULLETS);
+                    audio_play_explosion((uint8_t)roundf(
+                        255.0f * fminf(1.0f, size)));
+                }
                 if (a->health <= 0)
                     destroy_asteroid(j);
+
+                // A charged shot bursts even if the asteroid survives.
+                burst_bullet(impact.x, impact.y,
+                             impact.radius, impact.burst_count);
 
                 break;
             }
@@ -810,6 +931,9 @@ static void check_player_collisions(void)
             a->x, a->y, a->radius))
         {
             player.health--;
+            vibration_play(VIB_DAMAGE, 100, 350);
+            if (player.health > 0)
+                audio_play_hit();
             player.invulnTime = PLAYER_INVULN_TIME;
 
             // Apply knockback
@@ -842,6 +966,11 @@ static void check_player_collisions(void)
 
 static void asteroid_game_over(void)
 {
+    audio_set_charge(false, 0);
+    audio_music_stop();
+    audio_play_death();
+    charging = false;
+    chargeTime = 0.0f;
     screen = ASTEROID_GAME_OVER;
 
     char buffer[32];
@@ -885,7 +1014,9 @@ void asteroid_game_over_update(int button)
 
 void asteroid_game_init()
 {
-    printf("Starting Asteroid Game\n");
+    vibration_init();
+    vibration_stop();
+    //printf("Starting Asteroid Game\n");
     player = (Player) {
         .x = 160.0f,
         .y = 120.0f,
@@ -906,9 +1037,14 @@ void asteroid_game_init()
     // Initial Asteroid Wave
     srand(time(0));
     memset(asteroids, 0, sizeof(asteroids));
+    memset(bullets, 0, sizeof(bullets));
+    chargeTime = 0.0f;
+    charging = false;
 
     wave = 1;
     start_wave();
+    audio_set_charge(false, 0);
+    audio_music_start_asteroid();
 }
 
 static void draw_hud(void)
@@ -962,6 +1098,12 @@ static void draw_wave_overlay(void)
 
 void asteroid_game_update(int button, AnalogInput analog, float dt)
 {
+    if (button == 3)
+    {
+        asteroid_init();
+        return; // No more collisions or motor effects after leaving the game.
+    }
+
     float thrust = analog.delta[POT2_CHANNEL] / 4095.0f;
 
     if(analog.delta[2]*analog.delta[2] + analog.delta[3]*analog.delta[3] > JOY_DIR_TH)

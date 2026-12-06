@@ -1,0 +1,699 @@
+/* RP2350 game audio and vibration: 25 kHz wavetable mixer on SDK core 1.
+ * The hardware PWM carrier runs independently of the sample timer.
+ * Asteroid: user-composed High and Long Story Building (Hyperdrive remix).
+ * Foosball: Kickoff Club.
+ * Delivery Dash: Thaid (driving remix).
+ */
+#include "pwm.h"
+
+#ifdef PWM_AUDIO_DISABLED
+/* Desktop simulator: build this same source with -DPWM_AUDIO_DISABLED. */
+void vibration_init(void) {}
+void vibration_play(VibrationEvent event, uint8_t duty, uint32_t ms)
+{
+    (void)event;
+    (void)duty;
+    (void)ms;
+}
+void vibration_stop(void) {}
+void audio_init(void) {}
+void audio_core1_init(void) {}
+void audio_play_shot(uint8_t charge) { (void)charge; }
+void audio_play_explosion(uint8_t size) { (void)size; }
+void audio_play_hit(void) {}
+void audio_play_death(void) {}
+void audio_set_charge(bool active, uint8_t amount) { (void)active; (void)amount; }
+void audio_music_start_asteroid(void) {}
+void audio_music_stop(void) {}
+void audio_music_start_foosball(void) {}
+void audio_music_start_delivery(void) {}
+void audio_foosball_kick(uint8_t strength) { (void)strength; }
+void audio_foosball_bounce(uint8_t strength) { (void)strength; }
+void audio_foosball_cue(AudioFoosballCue cue) { (void)cue; }
+#else
+
+#include <stdatomic.h>
+#include <stddef.h>
+#include <string.h>
+#include "pico/stdlib.h"
+#include "pico/multicore.h"
+#include "pico/time.h"
+#include "hardware/pwm.h"
+#include "hardware/sync.h"
+#include "hardware/clocks.h"
+#include "pico/critical_section.h"
+
+#ifndef AUDIO_PIN
+#define AUDIO_PIN 25u
+#endif
+/* Motor PWM is independent of the speaker's audio sample IRQ.
+ * A lightweight timer on the default SDK alarm pool expires pulses even
+ * when the current game is no longer being updated. */
+#define VIBRATION_PWM_COUNTS 10000u
+#ifndef VIBRATION_PIN_2
+// GPIO22 (PWM3 A) and GPIO23 (PWM3 B) share the same counter.
+// Use the adjacent paired pin by default if VIBRATION_PIN is overridden.
+#define VIBRATION_PIN_2 (VIBRATION_PIN ^ 1u)
+#endif
+
+typedef struct {
+    uint64_t end_us;
+    uint8_t duty;
+} VibrationPulse;
+
+static VibrationPulse vibration_pulses[VIB_EVENT_COUNT];
+static critical_section_t vibration_lock;
+static repeating_timer_t vibration_timer;
+static bool vibration_ready = false;
+static uint8_t vibration_output = 0;
+static uint vibration_slice;
+
+// Called with the lock held. Independent pulse deadlines allow a stronger
+// short pulse to finish without prematurely silencing a weaker, longer one.
+static void vibration_refresh(uint64_t now)
+{
+    uint8_t duty = 0;
+    for (int i = 0; i < VIB_EVENT_COUNT; i++)
+    {
+        VibrationPulse *pulse = &vibration_pulses[i];
+        if (now >= pulse->end_us)
+            pulse->duty = 0;
+        if (pulse->duty > duty)
+            duty = pulse->duty;
+    }
+
+    if (duty != vibration_output)
+    {
+        uint16_t level = (uint16_t)(VIBRATION_PWM_COUNTS * duty / 100u);
+
+        // Both channels latch at the same PWM wrap: identical duty and phase.
+        pwm_set_both_levels(vibration_slice, level, level);
+        vibration_output = duty;
+    }
+}
+
+static bool vibration_timer_callback(repeating_timer_t *timer)
+{
+    (void)timer;
+    critical_section_enter_blocking(&vibration_lock);
+    vibration_refresh(time_us_64());
+    critical_section_exit(&vibration_lock);
+    return true;
+}
+
+void vibration_init(void)
+{
+    if (vibration_ready)
+        return;
+
+    uint slice = pwm_gpio_to_slice_num(VIBRATION_PIN);
+
+    // Both channels of a slice share its clock divider and period.
+    // Never reconfigure the speaker's PWM slice.
+    if (slice == pwm_gpio_to_slice_num(AUDIO_PIN) ||
+        slice != pwm_gpio_to_slice_num(VIBRATION_PIN_2) ||
+        pwm_gpio_to_channel(VIBRATION_PIN) == pwm_gpio_to_channel(VIBRATION_PIN_2))
+        return; // Both vibration GPIOs must use opposite channels of one slice.
+
+    vibration_slice = slice;
+
+    // Start with a low output before switching the GPIO to PWM.
+    gpio_init(VIBRATION_PIN);
+    gpio_put(VIBRATION_PIN, false);
+    gpio_set_dir(VIBRATION_PIN, GPIO_OUT);
+    gpio_init(VIBRATION_PIN_2);
+    gpio_put(VIBRATION_PIN_2, false);
+    gpio_set_dir(VIBRATION_PIN_2, GPIO_OUT);
+
+    // RP2350 PWM divider range: 1.0 to 255 + 15/16.
+    if (VIBRATION_HZ == 0u)
+        return;
+    float divider = (float)clock_get_hz(clk_sys) /
+                    ((float)VIBRATION_HZ * VIBRATION_PWM_COUNTS);
+    if (divider < 1.0f || divider > 255.9375f)
+        return;
+
+    pwm_config cfg = pwm_get_default_config();
+    pwm_config_set_wrap(&cfg, VIBRATION_PWM_COUNTS - 1u);
+    pwm_config_set_clkdiv(&cfg, divider);
+    pwm_init(slice, &cfg, false);
+    pwm_set_both_levels(slice, 0, 0);
+    gpio_set_function(VIBRATION_PIN, GPIO_FUNC_PWM);
+    gpio_set_function(VIBRATION_PIN_2, GPIO_FUNC_PWM);
+    pwm_set_enabled(slice, true);
+
+    critical_section_init(&vibration_lock);
+    // Use the SDK default alarm pool, not a new hardware alarm.
+    // If no timer slot is available, leave the motor safely off.
+    vibration_ready = add_repeating_timer_ms(5, vibration_timer_callback,
+                                             NULL, &vibration_timer);
+    if (!vibration_ready)
+        critical_section_deinit(&vibration_lock);
+}
+
+void vibration_play(VibrationEvent event, uint8_t duty, uint32_t ms)
+{
+    if (!vibration_ready || (unsigned)event >= VIB_EVENT_COUNT || !duty || !ms)
+        return;
+
+    if (duty > 100u) duty = 100u;
+    critical_section_enter_blocking(&vibration_lock);
+    uint64_t now = time_us_64();
+    VibrationPulse *pulse = &vibration_pulses[event];
+    if (now >= pulse->end_us || duty >= pulse->duty)
+    {
+        pulse->duty = duty;
+        pulse->end_us = now + (uint64_t)ms * 1000u;
+    }
+    vibration_refresh(now);
+    critical_section_exit(&vibration_lock);
+}
+
+void vibration_stop(void)
+{
+    if (!vibration_ready)
+        return;
+
+    critical_section_enter_blocking(&vibration_lock);
+    memset(vibration_pulses, 0, sizeof(vibration_pulses));
+    vibration_refresh(time_us_64());
+    critical_section_exit(&vibration_lock);
+}
+#define SAMPLE_RATE 25000u
+#define SAMPLE_US 40
+#define PWM_TOP 511u
+#define PWM_CENTER 256
+#define CONTROL_DIV 25u   /* 1 ms envelope and sequencer updates */
+#ifndef MASTER_VOLUME
+#define MASTER_VOLUME 200  /* percent; override with -DMASTER_VOLUME=200 */
+#endif
+#define PHASE_PER_HZ 171799u /* round(2^32 / 25000), < 2 ppm error */
+
+/* Stored in flash; copied to SRAM before the first audio IRQ. */
+static const int8_t sine_rom[256] = {
+    0, 3, 6, 9, 12, 16, 19, 22, 25, 28, 31, 34, 37, 40, 43, 46,
+    49, 51, 54, 57, 60, 63, 65, 68, 71, 73, 76, 78, 81, 83, 85, 88,
+    90, 92, 94, 96, 98, 100, 102, 104, 106, 107, 109, 111, 112, 113, 115, 116,
+    117, 118, 120, 121, 122, 122, 123, 124, 125, 125, 126, 126, 126, 127, 127, 127,
+    127, 127, 127, 127, 126, 126, 126, 125, 125, 124, 123, 122, 122, 121, 120, 118,
+    117, 116, 115, 113, 112, 111, 109, 107, 106, 104, 102, 100, 98, 96, 94, 92,
+    90, 88, 85, 83, 81, 78, 76, 73, 71, 68, 65, 63, 60, 57, 54, 51,
+    49, 46, 43, 40, 37, 34, 31, 28, 25, 22, 19, 16, 12, 9, 6, 3,
+    0, -3, -6, -9, -12, -16, -19, -22, -25, -28, -31, -34, -37, -40, -43, -46,
+    -49, -51, -54, -57, -60, -63, -65, -68, -71, -73, -76, -78, -81, -83, -85, -88,
+    -90, -92, -94, -96, -98, -100, -102, -104, -106, -107, -109, -111, -112, -113, -115, -116,
+    -117, -118, -120, -121, -122, -122, -123, -124, -125, -125, -126, -126, -126, -127, -127, -127,
+    -127, -127, -127, -127, -126, -126, -126, -125, -125, -124, -123, -122, -122, -121, -120, -118,
+    -117, -116, -115, -113, -112, -111, -109, -107, -106, -104, -102, -100, -98, -96, -94, -92,
+    -90, -88, -85, -83, -81, -78, -76, -73, -71, -68, -65, -63, -60, -57, -54, -51,
+    -49, -46, -43, -40, -37, -34, -31, -28, -25, -22, -19, -16, -12, -9, -6, -3,
+};
+static const int8_t triangle_rom[256] = {
+    0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30,
+    32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62,
+    63, 65, 67, 69, 71, 73, 75, 77, 79, 81, 83, 85, 87, 89, 91, 93,
+    95, 97, 99, 101, 103, 105, 107, 109, 111, 113, 115, 117, 119, 121, 123, 125,
+    127, 125, 123, 121, 119, 117, 115, 113, 111, 109, 107, 105, 103, 101, 99, 97,
+    95, 93, 91, 89, 87, 85, 83, 81, 79, 77, 75, 73, 71, 69, 67, 65,
+    64, 62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38, 36, 34,
+    32, 30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2,
+    0, -2, -4, -6, -8, -10, -12, -14, -16, -18, -20, -22, -24, -26, -28, -30,
+    -32, -34, -36, -38, -40, -42, -44, -46, -48, -50, -52, -54, -56, -58, -60, -62,
+    -63, -65, -67, -69, -71, -73, -75, -77, -79, -81, -83, -85, -87, -89, -91, -93,
+    -95, -97, -99, -101, -103, -105, -107, -109, -111, -113, -115, -117, -119, -121, -123, -125,
+    -127, -125, -123, -121, -119, -117, -115, -113, -111, -109, -107, -105, -103, -101, -99, -97,
+    -95, -93, -91, -89, -87, -85, -83, -81, -79, -77, -75, -73, -71, -69, -67, -65,
+    -64, -62, -60, -58, -56, -54, -52, -50, -48, -46, -44, -42, -40, -38, -36, -34,
+    -32, -30, -28, -26, -24, -22, -20, -18, -16, -14, -12, -10, -8, -6, -4, -2,
+};
+static const int8_t pulse_rom[256] = {
+    0, 6, 12, 18, 24, 29, 35, 40, 45, 50, 54, 59, 62, 66, 69, 72,
+    75, 77, 79, 80, 81, 82, 83, 83, 83, 83, 83, 82, 82, 81, 80, 79,
+    78, 77, 76, 75, 74, 73, 73, 72, 71, 71, 71, 70, 70, 70, 70, 70,
+    71, 71, 72, 72, 73, 73, 74, 74, 75, 75, 76, 76, 77, 77, 77, 77,
+    77, 77, 77, 77, 77, 76, 76, 75, 75, 74, 74, 73, 73, 72, 72, 71,
+    71, 70, 70, 70, 70, 70, 71, 71, 71, 72, 73, 73, 74, 75, 76, 77,
+    78, 79, 80, 81, 82, 82, 83, 83, 83, 83, 83, 82, 81, 80, 79, 77,
+    75, 72, 69, 66, 62, 59, 54, 50, 45, 40, 35, 29, 24, 18, 12, 6,
+    0, -6, -12, -18, -24, -29, -35, -40, -45, -50, -54, -59, -62, -66, -69, -72,
+    -75, -77, -79, -80, -81, -82, -83, -83, -83, -83, -83, -82, -82, -81, -80, -79,
+    -78, -77, -76, -75, -74, -73, -73, -72, -71, -71, -71, -70, -70, -70, -70, -70,
+    -71, -71, -72, -72, -73, -73, -74, -74, -75, -75, -76, -76, -77, -77, -77, -77,
+    -77, -77, -77, -77, -77, -76, -76, -75, -75, -74, -74, -73, -73, -72, -72, -71,
+    -71, -70, -70, -70, -70, -70, -71, -71, -71, -72, -73, -73, -74, -75, -76, -77,
+    -78, -79, -80, -81, -82, -82, -83, -83, -83, -83, -83, -82, -81, -80, -79, -77,
+    -75, -72, -69, -66, -62, -59, -54, -50, -45, -40, -35, -29, -24, -18, -12, -6,
+};
+static const int8_t noise_rom[256] = {
+    23, 1, 27, -65, -22, 123, 21, -88, -47, -42, -115, -69, -107, 40, 46, 122,
+    -12, 40, -27, -126, 16, 27, 82, -120, 95, 75, 1, 95, -14, 103, -32, -95,
+    22, 10, -75, 66, 59, 23, -33, 46, 123, 40, -24, 43, 74, 67, 112, 45,
+    64, 71, -83, -66, -37, 53, 17, -44, -27, -26, 8, -43, -41, 121, -122, 26,
+    -8, 73, -63, -56, -71, 34, 95, -51, 24, -27, 0, 103, 1, 91, 126, 94,
+    -68, -83, 121, 82, -106, -106, -122, 66, -86, 103, 81, -92, -126, 62, -29, -22,
+    -68, -64, 5, -63, 41, -68, 118, 116, 15, -10, 28, 117, -92, 12, -121, 116,
+    117, 80, -106, 71, -15, -60, -96, -81, -106, -107, 56, 28, -111, 23, -108, 111,
+    38, 16, 40, -97, 49, 32, -122, 0, 65, -12, 79, -10, -20, -80, -24, 82,
+    87, 90, -45, -95, 55, -23, -10, -14, 123, 100, 83, -115, 64, -11, 99, 61,
+    120, -72, 46, -86, -80, -118, -79, -9, -29, -1, -115, -26, -51, 100, -7, -117,
+    66, -22, 56, -29, 58, 20, 80, 112, 37, 120, 111, 50, 74, -21, -108, 1,
+    -41, 47, 23, -43, -50, 32, -112, -9, 6, -8, -69, 88, 118, -125, -117, 30,
+    16, -113, 72, 22, 71, -30, -3, -109, -127, 86, 127, -102, 34, 121, -51, -69,
+    -126, 82, -2, -77, -3, -71, -60, 97, 31, -99, 103, -27, 61, -42, -24, -76,
+    91, 117, -44, -2, 100, 88, -14, -30, -22, -113, -62, 49, 24, -90, -2, -26,
+};
+static const uint32_t note_steps_rom[96] = {
+    0, 1488113, 1576601, 1670350, 1769674, 1874905, 1986392, 2104509,
+    2229650, 2362232, 2502698, 2651516, 2809183, 2976226, 3153201, 3340701,
+    3539349, 3749810, 3972785, 4209019, 4459300, 4724464, 5005395, 5303032,
+    5618366, 5952452, 6306403, 6681401, 7078698, 7499619, 7945570, 8418038,
+    8918600, 9448928, 10010791, 10606063, 11236732, 11904903, 12612806, 13362802,
+    14157396, 14999238, 15891139, 16836076, 17837201, 18897856, 20021581, 21212126,
+    22473465, 23809807, 25225611, 26725604, 28314792, 29998477, 31782279, 33672152,
+    35674402, 37795712, 40043162, 42424253, 44946930, 47619613, 50451223, 53451209,
+    56629583, 59996953, 63564558, 67344303, 71348804, 75591424, 80086324, 84848505,
+    89893860, 95239227, 100902446, 106902418, 113259166, 119993907, 127129116, 134688606,
+    142697608, 151182849, 160172649, 169697010, 179787719, 190478454, 201804892, 213804835,
+    226518332, 239987813, 254258231, 269377212, 285395215, 302365698, 320345298, 339394020,
+};
+
+/* Music assets live separately from the synthesizer. */
+#include "music_asteroid.h"
+#include "music_foosball.h"
+#include "music_delivery.h"
+
+/* SRAM copies are sized from their ROM data, not hard-coded bar counts. */
+static uint8_t asteroid_patterns[sizeof asteroid_patterns_rom / sizeof asteroid_patterns_rom[0]][16][2];
+static uint8_t asteroid_order[sizeof asteroid_order_rom];
+static uint8_t foosball_patterns[sizeof foosball_patterns_rom / sizeof foosball_patterns_rom[0]][16][2];
+static uint8_t foosball_order[sizeof foosball_order_rom];
+static uint8_t delivery_patterns[sizeof delivery_patterns_rom / sizeof delivery_patterns_rom[0]][16][2];
+static uint8_t delivery_order[sizeof delivery_order_rom];
+static int8_t waves[6][256];
+static uint32_t note_steps[96];
+enum { SINE, TRIANGLE, PULSE, NOISE, PULSE25_4BIT, PULSE50_4BIT };
+
+/* Dedicated retro instruments. Keep existing effect and Foosball tables intact.
+ * Bipolar 4-bit duty-cycle waves, scaled to the signed 8-bit mixer range.
+ * The 25% wave uses asymmetric levels to keep its average near zero. */
+static void init_retro_waves(void)
+{
+    for (unsigned i = 0; i < 256; ++i)
+    {
+        waves[PULSE25_4BIT][i] = i < 64 ? 119 : -40;
+        waves[PULSE50_4BIT][i] = i < 128 ? 119 : -119;
+    }
+}
+
+typedef struct {
+    uint32_t phase, step;
+    uint8_t wave;
+    uint8_t gain, target;
+} Voice;
+typedef struct {
+    Voice v;
+    uint16_t elapsed, duration, start_hz, end_hz;
+    uint8_t peak;
+    bool active;
+} Effect;
+
+/* Mailboxes: each has exactly one writer (core 0) and reader (core 1).
+ * Sequence in high 24 bits; payload in low 8. Aligned 32-bit atomic
+ * load/store only, no spinlocks, no FIFO stalls, no allocations in IRQ. */
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "Audio needs lock-free 32-bit atomics");
+static _Atomic uint32_t shot_cmd, explosion_cmd, damage_cmd, music_cmd;
+static _Atomic uint32_t fb_kick_cmd, fb_bounce_cmd, fb_cue_cmd;
+static _Atomic uint32_t charge_cmd; /* 0 = off, 1..256 = active amount + 1 */
+static uint32_t seen_shot, seen_explosion, seen_damage, seen_music;
+static uint32_t seen_fb_kick, seen_fb_bounce, seen_fb_cue;
+static Voice lead, bass, charge_voice;
+static Effect fb_kick, fb_bounce, fb_cue;
+static uint8_t cue_id, cue_index;
+static bool cue_active;
+static uint16_t cue_ms;
+static uint8_t music_track;
+static Effect shot, explosion, damage, drum, music_hat;
+static bool music_on;
+static uint8_t bar, beat, control_count;
+static uint16_t music_ms;
+static uint audio_slice, audio_channel;
+static repeating_timer_t audio_timer;
+static bool launched; /* accessed only by core 0 */
+static bool installed; /* accessed only by core 1 */
+
+static void publish(_Atomic uint32_t *mailbox, uint8_t payload)
+{
+    uint32_t old = atomic_load_explicit(mailbox, memory_order_relaxed);
+    uint32_t next = ((old + 256u) & 0xffffff00u) | payload;
+    atomic_store_explicit(mailbox, next, memory_order_release);
+}
+
+void audio_play_shot(uint8_t amount) { publish(&shot_cmd, amount); }
+void audio_play_explosion(uint8_t size) { publish(&explosion_cmd, size); }
+void audio_play_hit(void) { publish(&damage_cmd, 0); }
+void audio_play_death(void) { publish(&damage_cmd, 1); }
+void audio_set_charge(bool active, uint8_t amount)
+{
+    atomic_store_explicit(&charge_cmd, active ? (uint32_t)amount + 1u : 0u,
+                          memory_order_release);
+}
+void audio_music_start_asteroid(void) { publish(&music_cmd, 1); }
+void audio_music_stop(void) { publish(&music_cmd, 0); }
+void audio_music_start_foosball(void) { publish(&music_cmd, 2); }
+void audio_music_start_delivery(void) { publish(&music_cmd, 3); }
+void audio_foosball_kick(uint8_t strength) { publish(&fb_kick_cmd, strength); }
+void audio_foosball_bounce(uint8_t strength) { publish(&fb_bounce_cmd, strength); }
+void audio_foosball_cue(AudioFoosballCue cue) {
+    if ((unsigned)cue <= AUDIO_FB_LOSE) publish(&fb_cue_cmd, (uint8_t)cue);
+}
+
+static inline uint32_t hz_step(uint32_t hz) { return hz * PHASE_PER_HZ; }
+static inline int voice_sample(Voice *v)
+{
+    /* Slew volume by one PWM amplitude unit per sample to suppress clicks. */
+    if (v->gain < v->target) ++v->gain;
+    else if (v->gain > v->target) --v->gain;
+    if (!v->gain) return 0;
+    v->phase += v->step;
+    return ((int)waves[v->wave][v->phase >> 24] * v->gain) / 128;
+}
+
+static void start_effect(Effect *e, uint8_t wave, uint16_t from,
+                         uint16_t to, uint16_t ms, uint8_t peak)
+{
+    e->v.wave = wave;
+    e->v.step = hz_step(from);
+    e->elapsed = 0;
+    e->duration = ms;
+    e->start_hz = from;
+    e->end_hz = to;
+    e->peak = peak;
+    e->active = true;
+}
+
+static void tick_effect(Effect *e)
+{
+    if (!e->active) return;
+    if (e->elapsed >= e->duration) {
+        e->active = false;
+        e->v.target = 0;
+        return;
+    }
+    int32_t delta = (int32_t)e->end_hz - e->start_hz;
+    uint32_t hz = (uint32_t)((int32_t)e->start_hz +
+                           delta * e->elapsed / e->duration);
+    uint32_t left = e->duration - e->elapsed;
+    e->v.step = hz_step(hz);
+    /* Quadratic decay for a more percussive sound. */
+    e->v.target = (uint8_t)((uint32_t)e->peak * left * left /
+                            ((uint32_t)e->duration * e->duration));
+    ++e->elapsed;
+}
+
+static void set_note(Voice *v, uint8_t note, uint8_t wave, uint8_t gain)
+{
+    if (note == 255u) return;
+    if (note == 0 || note >= 96u) { v->target = 0; return; }
+    v->wave = wave;
+    v->step = note_steps[note];
+    v->target = gain;
+}
+
+/* Each cue is a short monophonic jingle; zero terminates it.
+ * Notes are MIDI numbers, duration is in 10 ms units. */
+typedef struct { uint8_t note, ticks; } CueNote;
+static const CueNote cues[][6] = {
+    {{84,4}},                                      /* click */
+    {{72,8},{76,8},{79,14}},                        /* connected */
+    {{79,6},{84,12}},                              /* ready */
+    {{76,9}},                                      /* countdown */
+    {{88,22}},                                     /* kickoff */
+    {{72,9},{76,9},{79,9},{84,22}},                 /* goal */
+    {{67,12},{63,12},{60,22}},                      /* concede */
+    {{72,10},{76,10},{79,10},{84,10},{88,35}},       /* win */
+    {{72,14},{69,14},{65,14},{60,36}}               /* lose */
+};
+static void cue_tick(void)
+{
+    if (!cue_active) return;
+    if (cue_ms == 0) {
+        const CueNote *n = &cues[cue_id][cue_index++];
+        if (!n->note) { cue_active = false; return; }
+        cue_ms = (uint16_t)n->ticks * 10u;
+        /* The wavetable oscillator and decay envelope are shared with SFX. */
+        fb_cue.v.wave = cue_id == AUDIO_FB_START ? PULSE : TRIANGLE;
+        fb_cue.v.step = note_steps[n->note];
+        fb_cue.v.target = cue_id == AUDIO_FB_CLICK ? 38 : 72;
+    }
+    if (--cue_ms == 6u || cue_ms == 0u) fb_cue.v.target = 0;
+}
+
+/* All songs use the same two-voice sequencer and independent orders. */
+static void music_tick(void)
+{
+    if (!music_on) return;
+
+    bool fb = music_track == 2;
+    bool delivery = music_track == 3;
+    const uint8_t (*song_patterns)[16][2];
+    const uint8_t *song_order;
+    unsigned order_length;
+    uint16_t step_ms;
+
+    if (delivery)
+    {
+        song_patterns = delivery_patterns;
+        song_order = delivery_order;
+        order_length = sizeof delivery_order;
+        step_ms = DELIVERY_STEP_MS;
+    }
+    else if (fb)
+    {
+        song_patterns = foosball_patterns;
+        song_order = foosball_order;
+        order_length = sizeof foosball_order;
+        step_ms = FOOSBALL_STEP_MS;
+    }
+    else
+    {
+        song_patterns = asteroid_patterns;
+        song_order = asteroid_order;
+        order_length = sizeof asteroid_order;
+        step_ms = ASTEROID_REMIX_STEP_MS;
+    }
+
+    if (music_ms == 0)
+    {
+        const uint8_t *notes = song_patterns[song_order[bar]][beat];
+        set_note(&lead, notes[0], fb ? TRIANGLE : PULSE25_4BIT, fb ? 47 : (delivery ? 43 : 35));
+        set_note(&bass, notes[1], (fb || delivery) ? TRIANGLE : PULSE50_4BIT, fb ? 35 : (delivery ? 37 : 25));
+
+        if (fb)
+        {
+            /* Preserve Kickoff Club's existing drum pattern. */
+            if ((beat & 3u) == 0)
+                start_effect(&drum, SINE, 150, 46, 80, 14);
+            else if ((beat & 3u) == 2)
+                start_effect(&drum, NOISE, 95, 65, 32, 9);
+        }
+        else if (delivery)
+        {
+            /* Driving groove: kick on beats 1/3, snare on 2/4,
+             * closed hats on eighth notes and an extra pickup kick. */
+            if (beat == 0 || beat == 8 || beat == 11)
+                start_effect(&drum, SINE, 160, 48, 78, 28);
+            else if (beat == 4 || beat == 12)
+                start_effect(&drum, NOISE, 110, 58, 70, 23);
+            if ((beat & 1u) == 0)
+                start_effect(&music_hat, NOISE, 160, 100, 22, 10);
+        }
+        else
+        {
+            /* Hyperdrive: driving kick, backbeat snare and separate hi-hat. */
+            if ((beat & 3u) == 0)
+            {
+                if ((beat & 7u) == 0)
+                    start_effect(&drum, SINE, 165, 42, 85, 28);
+                else
+                    start_effect(&drum, NOISE, 100, 50, 80, 23);
+            }
+            if ((beat & 1u) == 0)
+                start_effect(&music_hat, NOISE, 145, 100, 24, 9);
+        }
+    }
+
+    /* Sustain (255) holds the previous pitch across tracker steps. */
+    if (music_ms == step_ms - 13u)
+    {
+        uint8_t next_beat = (beat + 1u) & 15u;
+        unsigned next_bar = next_beat ? bar : (bar + 1u) % order_length;
+        const uint8_t *next = song_patterns[song_order[next_bar]][next_beat];
+        if (next[0] != 255u) lead.target = 0;
+        if (next[1] != 255u) bass.target = 0;
+    }
+
+    if (++music_ms >= step_ms)
+    {
+        music_ms = 0;
+        if (++beat >= 16u)
+        {
+            beat = 0;
+            bar = (bar + 1u) % order_length;
+        }
+    }
+}
+
+static void control_tick(void)
+{
+    uint32_t cmd = atomic_load_explicit(&music_cmd, memory_order_acquire);
+    if (cmd != seen_music) {
+        seen_music = cmd;
+        music_track = (uint8_t)cmd;
+        music_on = music_track != 0;
+        lead.target = bass.target = drum.v.target = 0;
+        drum.active = music_hat.active = false;
+        music_hat.v.target = 0;
+        if (music_on) {
+            bar = beat = 0;
+            music_ms = 0;
+            /* Retry: cancel lingering effects from the preceding game. */
+            shot.active = explosion.active = damage.active = false;
+            shot.v.target = explosion.v.target = damage.v.target = 0;
+            fb_kick.active = fb_bounce.active = cue_active = false;
+            fb_kick.v.target = fb_bounce.v.target = fb_cue.v.target = 0;
+        }
+    }
+    cmd = atomic_load_explicit(&shot_cmd, memory_order_acquire);
+    if (cmd != seen_shot) {
+        seen_shot = cmd;
+        uint32_t a = cmd & 255u;
+        start_effect(&shot, a ? TRIANGLE : PULSE,
+                     1900u - 1160u * a / 255u,
+                     280u - 185u * a / 255u,
+                     90u + 130u * a / 255u, 55);
+    }
+    cmd = atomic_load_explicit(&explosion_cmd, memory_order_acquire);
+    if (cmd != seen_explosion) {
+        seen_explosion = cmd;
+        uint32_t a = cmd & 255u;
+        start_effect(&explosion, NOISE, 115u - 35u * a / 255u,
+                     18u, 90u + 160u * a / 255u, 38);
+    }
+    cmd = atomic_load_explicit(&damage_cmd, memory_order_acquire);
+    if (cmd != seen_damage) {
+        seen_damage = cmd;
+        if (cmd & 255u)
+            start_effect(&damage, PULSE, 420, 55, 850, 50);
+        else
+            start_effect(&damage, PULSE, 650, 120, 240, 50);
+    }
+    cmd = atomic_load_explicit(&charge_cmd, memory_order_acquire);
+    if (cmd) {
+        uint32_t a = cmd - 1u;
+        charge_voice.wave = SINE;
+        charge_voice.step = hz_step(900u - 720u * a / 255u);
+        charge_voice.target = 13u + 13u * a / 255u;
+    } else charge_voice.target = 0;
+
+    cmd = atomic_load_explicit(&fb_kick_cmd, memory_order_acquire);
+    if (cmd != seen_fb_kick) {
+        seen_fb_kick = cmd;
+        unsigned a = cmd & 255u;
+        start_effect(&fb_kick, TRIANGLE, 360u + a, 95, 65u + a/5u, 55u + a/10u);
+    }
+    cmd = atomic_load_explicit(&fb_bounce_cmd, memory_order_acquire);
+    if (cmd != seen_fb_bounce) {
+        seen_fb_bounce = cmd;
+        unsigned a = cmd & 255u;
+        start_effect(&fb_bounce, SINE, 680u + a*2u, 220, 42, 22u + a/8u);
+    }
+    cmd = atomic_load_explicit(&fb_cue_cmd, memory_order_acquire);
+    if (cmd != seen_fb_cue) {
+        seen_fb_cue = cmd;
+        uint8_t next = (uint8_t)cmd;
+        /* Score jingles take priority over short UI/countdown cues. */
+        if (!cue_active || cue_id < AUDIO_FB_GOAL || next >= AUDIO_FB_GOAL) {
+            cue_id = next; cue_index = 0; cue_ms = 0; cue_active = true;
+        }
+    }
+    cue_tick();
+    tick_effect(&fb_kick);
+    tick_effect(&fb_bounce);
+    music_tick();
+    tick_effect(&shot);
+    tick_effect(&explosion);
+    tick_effect(&damage);
+    tick_effect(&drum);
+    tick_effect(&music_hat);
+}
+
+/* SDK calls this from a hardware alarm IRQ on core 1, every 40 us.
+ * Audio control is updated only every 25 samples; the fast path is
+ * eleven table lookups, phase additions, gains and a single CC write. */
+static bool __not_in_flash_func(audio_sample_irq)(repeating_timer_t *timer)
+{
+    (void)timer;
+    if (control_count == 0) control_tick();
+    if (++control_count == CONTROL_DIV) control_count = 0;
+    int mixed = voice_sample(&lead) + voice_sample(&bass) +
+                voice_sample(&drum.v) + voice_sample(&shot.v) +
+                voice_sample(&explosion.v) + voice_sample(&damage.v) +
+                voice_sample(&charge_voice) + voice_sample(&fb_kick.v) +
+                voice_sample(&fb_bounce.v) + voice_sample(&fb_cue.v) +
+                voice_sample(&music_hat.v);
+    mixed = mixed * MASTER_VOLUME / 100;
+    int cc = PWM_CENTER + mixed;
+    if (cc < 0) cc = 0;
+    if (cc > (int)PWM_TOP) cc = PWM_TOP;
+    pwm_set_chan_level(audio_slice, audio_channel, (uint16_t)cc);
+    return true;
+}
+
+void audio_core1_init(void)
+{
+    if (installed) return;
+    if (get_core_num() != 1) panic("Audio timer must be installed on core 1");
+    memcpy(waves[SINE], sine_rom, sizeof sine_rom);
+    memcpy(waves[TRIANGLE], triangle_rom, sizeof triangle_rom);
+    memcpy(waves[PULSE], pulse_rom, sizeof pulse_rom);
+    memcpy(waves[NOISE], noise_rom, sizeof noise_rom);
+    memcpy(note_steps, note_steps_rom, sizeof note_steps);
+    init_retro_waves();
+    memcpy(asteroid_patterns, asteroid_patterns_rom, sizeof asteroid_patterns);
+    memcpy(asteroid_order, asteroid_order_rom, sizeof asteroid_order);
+    memcpy(foosball_patterns, foosball_patterns_rom, sizeof foosball_patterns);
+    memcpy(foosball_order, foosball_order_rom, sizeof foosball_order);
+    memcpy(delivery_patterns, delivery_patterns_rom, sizeof delivery_patterns);
+    memcpy(delivery_order, delivery_order_rom, sizeof delivery_order);
+    audio_slice = pwm_gpio_to_slice_num(AUDIO_PIN);
+    audio_channel = pwm_gpio_to_channel(AUDIO_PIN);
+    pwm_config cfg = pwm_get_default_config();
+    pwm_config_set_wrap(&cfg, PWM_TOP);
+    pwm_config_set_clkdiv(&cfg, 1.0f);
+    pwm_init(audio_slice, &cfg, false);
+    pwm_set_chan_level(audio_slice, audio_channel, PWM_CENTER);
+    gpio_set_function(AUDIO_PIN, GPIO_FUNC_PWM);
+    pwm_set_enabled(audio_slice, true);
+
+    /* A new pool binds its hardware alarm IRQ to the creating core. */
+    alarm_pool_t *pool = alarm_pool_create_with_unused_hardware_alarm(1);
+    if (!alarm_pool_add_repeating_timer_us(pool, -SAMPLE_US, audio_sample_irq,
+                                          NULL, &audio_timer))
+        panic("Cannot start audio timer");
+    installed = true;
+}
+
+static void audio_core1_main(void)
+{
+    audio_core1_init();
+    for (;;) __wfi(); /* Wake for the next audio IRQ; no busy polling. */
+}
+
+void audio_init(void)
+{
+    if (launched) return;
+    vibration_init(); // Start the motor output safely off at console startup.
+    launched = true;
+    multicore_launch_core1(audio_core1_main);
+}
+#endif
