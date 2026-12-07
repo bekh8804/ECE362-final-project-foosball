@@ -342,6 +342,12 @@ static void draw_car(Vec p,float a,float scale){
     RR(-6,-3,1,2,RED);RR(-6,1,1,2,RED);
     #undef RR
 }
+void delivery_draw_icon(int cx, int cy){
+    bool previous_view = world_view;
+    world_view = false;
+    draw_car((Vec){cx,cy}, -PI/2, 3.2f);
+    world_view = previous_view;
+}
 static void draw_truck(const Truck *t){
     Vec p=truck_pos(t),a=nodes[t->from],b=nodes[t->to];float angle=atan2f(b.y-a.y,b.x-a.x);
     rotated_rect(p,angle,-15,-6,30,12,BLACK);

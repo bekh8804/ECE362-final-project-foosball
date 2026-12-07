@@ -27,7 +27,7 @@
 #define JOY_INVERT_VERTICAL   0 /* set to 1 if up/down is reversed */
 #define JOY_INVERT_HORIZONTAL 0 /* set to 1 if left/right is reversed */
 #define JOY_DEADZONE       0.13f
-#define JOY_SELECT_ZONE    0.20f /* center column moves both rows */
+#define JOY_SELECT_ZONE    0.60f /* wider center column moves both rows */
 
 // Match rules and update intervals (milliseconds, except STEP in seconds)
 #define WIN_SCORE      5
@@ -250,9 +250,47 @@ static void sound_reset(void)
 
 // Reuse the shared vibration driver's independent event slots.
 // Keep goal, player contact and wall bounce separate so the strongest wins.
+/* Enable minimum motor rotation only during an active match. */
+#ifndef FB_VIB_IDLE_DUTY
+#define FB_VIB_IDLE_DUTY 30u
+#endif
+#define FB_VIB_DUTY 100u
+// Keep full-duty pulses for quick motor response; scale their duration.
+// Bounce power encodes the incoming normal velocity (0..MAX_BALL_SPEED).
+// A quadratic curve makes slow and glancing contacts much gentler.
+#define FB_VIB_BOUNCE_DEAD_POWER 26u /* about 36 pixels/sec */
+#define FB_VIB_BOUNCE_MIN_PULSE_MS 5u /* skip sub-timer-tick pulses */
+#define FB_VIB_WALL_MAX_MS 40u
+#define FB_VIB_HIT_MAX_MS 100u
+#define FB_VIB_KICK_MIN_MS 80u
+#define FB_VIB_KICK_MAX_MS 180u
+#define FB_VIB_HARD_MS 270u
+#define FB_VIB_END_MS 700u
 #define FB_VIB_GOAL VIB_DAMAGE
+#define FB_VIB_KICK VIB_EXPLOSION
 #define FB_VIB_HIT  VIB_LAUNCH
 #define FB_VIB_WALL VIB_ASTEROID
+#define FB_VIB_COUNTDOWN_MS 75u
+#define FB_VIB_START_MS 500u
+
+// Map the existing 8-bit impact or charge strength onto a pulse duration.
+static uint32_t impact_duration(uint8_t power, uint32_t low, uint32_t high)
+{
+    return low + ((high - low) * (uint32_t)power + 127u) / 255u;
+}
+
+// Squared normal impact speed, above a small dead zone. No fixed minimum
+// pulse: weak contacts can be completely silent in the motor, but not audio.
+static uint32_t bounce_duration(uint8_t power, uint32_t max_ms)
+{
+    if (power <= FB_VIB_BOUNCE_DEAD_POWER)
+        return 0u;
+    const uint32_t span = 255u - FB_VIB_BOUNCE_DEAD_POWER;
+    const uint32_t excess = (uint32_t)power - FB_VIB_BOUNCE_DEAD_POWER;
+    const uint32_t denom = span * span;
+    uint32_t ms = (max_ms * excess * excess + denom / 2u) / denom;
+    return ms >= FB_VIB_BOUNCE_MIN_PULSE_MS ? ms : 0u;
+}
 
 // Called on both consoles after updating the world.
 // Compare the current counters and scores with the last played values.
@@ -269,29 +307,19 @@ static void sound_world(void)
     if (g.w.kick_seq != sound.kick)
     {
         audio_foosball_kick(g.w.kick_power);
-        // Charged kicks are strongest when the potentiometer is fully pulled.
-        unsigned power = g.w.kick_power;
-        vibration_play(FB_VIB_HIT,
-                       (uint8_t)(65u + 30u * power / 255u),
-                       90u + 70u * power / 255u);
+        // Full-duty pulses: distinguish impact strength by duration.
+        vibration_play(FB_VIB_KICK, FB_VIB_DUTY,
+                       impact_duration(g.w.kick_power, FB_VIB_KICK_MIN_MS, FB_VIB_KICK_MAX_MS));
     }
     if (g.w.bounce_seq != sound.bounce)
     {
         audio_foosball_bounce(g.w.bounce_power);
-        unsigned power = g.w.bounce_power;
-        if (g.w.bounce_is_player)
-        {
-            // Normal rod contact also feels stronger than a wall bounce.
-            vibration_play(FB_VIB_HIT,
-                           (uint8_t)(55u + 15u * power / 255u),
-                           75u + 35u * power / 255u);
-        }
-        else
-        {
-            vibration_play(FB_VIB_WALL,
-                           (uint8_t)(35u + 10u * power / 255u),
-                           65u + 25u * power / 255u);
-        }
+        // Both peers use the same incoming normal impact speed from the host.
+        uint32_t ms = bounce_duration(g.w.bounce_power,
+                       g.w.bounce_is_player ? FB_VIB_HIT_MAX_MS : FB_VIB_WALL_MAX_MS);
+        if (ms != 0u)
+            vibration_play(g.w.bounce_is_player ? FB_VIB_HIT : FB_VIB_WALL,
+                           FB_VIB_DUTY, ms);
     }
     sound.kick = g.w.kick_seq;
     sound.bounce = g.w.bounce_seq;
@@ -304,7 +332,8 @@ static void sound_world(void)
                                    ? (g.w.score[me] >= WIN_SCORE ? AUDIO_FB_WIN : AUDIO_FB_LOSE)
                                    : (mine ? AUDIO_FB_GOAL : AUDIO_FB_CONCEDE);
         audio_foosball_cue(cue);
-        vibration_play(FB_VIB_GOAL, 100, 350);
+        vibration_play(FB_VIB_GOAL, FB_VIB_DUTY,
+                       g.screen == FB_GAMEOVER ? FB_VIB_END_MS : FB_VIB_HARD_MS);
     }
     sound.score[0] = g.w.score[0];
     sound.score[1] = g.w.score[1];
@@ -321,16 +350,15 @@ static void sound_world(void)
     }
     if (n != sound.countdown)
     {
-        if (!scored)
+        if (n > 0)
         {
-            if (n > 0)
-            {
-                audio_foosball_cue(AUDIO_FB_COUNTDOWN);
-            }
-            else if (sound.countdown > 0)
-            {
-                audio_foosball_cue(AUDIO_FB_START);
-            }
+            audio_countdown_beep(false);
+            vibration_play(FB_VIB_WALL, FB_VIB_DUTY, FB_VIB_COUNTDOWN_MS);
+        }
+        else if (sound.countdown > 0)
+        {
+            audio_countdown_beep(true);
+            vibration_play(FB_VIB_WALL, FB_VIB_DUTY, FB_VIB_START_MS);
         }
         sound.countdown = n;
     }
@@ -401,11 +429,15 @@ static void screen_set(FoosballScreen s)
         if (s == FB_GAME)
         {
             vibration_stop();
+            vibration_set_idle(FB_VIB_IDLE_DUTY);
             sound_reset();
             audio_music_start_foosball();
         }
         else if (old == FB_GAME)
         {
+            // Disable idle without cancelling the final score pulse.
+            vibration_set_idle(0);
+            audio_countdown_stop();
             // Stop before the win/lose cue or return to the menu.
             audio_music_stop();
         }
@@ -1426,9 +1458,9 @@ static void title(const char *s)
     text_center(12, s, C_WHITE, 2);
 }
 
-static void draw_ball_icon(int cx, int cy)
+void foosball_draw_icon(int cx, int cy, int r)
 {
-    const int r = 36;
+    if (r <= 0 || r > 36) return;
 
     const int patches[5][3] = {
         {-15, -28, 9}, {15, -28, 9}, {32, 13, 10}, {-4, 32, 10}, {-32, 2, 9}};
@@ -1446,9 +1478,9 @@ static void draw_ball_icon(int cx, int cy)
 
             for (int i = 0; i < 5; i++)
             {
-                int dx = x - patches[i][0];
-                int dy = y - patches[i][1];
-                int pr = patches[i][2];
+                int dx = x - patches[i][0] * r / 36;
+                int dy = y - patches[i][1] * r / 36;
+                int pr = patches[i][2] * r / 36;
 
                 if (dx * dx + dy * dy <= pr * pr)
                 {
@@ -1459,7 +1491,12 @@ static void draw_ball_icon(int cx, int cy)
         }
     }
 
-    disk(cx, cy, 13, C_BLACK);
+    disk(cx, cy, 13 * r / 36, C_BLACK);
+}
+
+static void draw_ball_icon(int cx, int cy)
+{
+    foosball_draw_icon(cx, cy, 36);
 }
 
 static void draw_trophy(int x, int y)

@@ -1,13 +1,30 @@
 /* ILI9341 / RP2350B, 320x240, RGB565, Pico SDK.
- * Draw into RAM; send changed 16x16 tiles on lcd_update().
+ * Draw into RAM; merge changed 16x16 tiles and send using TX-only SPI DMA.
+ * Permanent CS, bounded transfer waits, automatic DMA fallback.
+ * lcd_update() remains synchronous: no framebuffer races or new core tasks.
  * All LCD calls must run on the same core, outside interrupt handlers.
  */
 #include "console_spi.h"
 #include "pico/stdlib.h"
 #include "hardware/spi.h"
+#include "hardware/clocks.h"
+#include "hardware/dma.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Enable O2 only for this display-driver translation unit. */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("O2")
+#endif
+
+#ifndef LCD_USE_DMA
+#define LCD_USE_DMA 1
+#endif
+#ifndef LCD_KEEP_SELECTED
+#define LCD_KEEP_SELECTED 1
+#endif
 
 #define LCD_SPI spi0
 #define LCD_RST 32u
@@ -17,10 +34,16 @@
 #define LCD_RX  36u
 #define LCD_CS  37u
 #ifndef LCD_SPI_HZ
-#define LCD_SPI_HZ 10000000u /* conservative datasheet timing */
+#define LCD_SPI_HZ (clock_get_hz(clk_peri) / 2u) /* fastest hardware SPI clock */
 #endif
 #ifndef LCD_MADCTL
 #define LCD_MADCTL 0xE8u /* landscape, BGR; try 0xE8 for opposite rotation */
+#endif
+#ifndef LCD_FULL_REFRESH_FRAMES
+#define LCD_FULL_REFRESH_FRAMES 12u
+#endif
+#ifndef LCD_IDLE_REFRESH_US
+#define LCD_IDLE_REFRESH_US 500000u
 #endif
 #define TILE 16
 #define TX (LCD_WIDTH / TILE)
@@ -32,6 +55,108 @@ static uint16_t frame[LCD_HEIGHT][LCD_WIDTH];
 static uint16_t shown[LCD_HEIGHT][LCD_WIDTH];
 static bool initialized;
 static bool shown_valid;
+static bool recovery_needed;
+static unsigned updates_since_full;
+static uint64_t last_update_us;
+static uint lcd_baud;
+/* Inspect these symbols with the debugger; no potentially blocking printf. */
+volatile uint32_t lcd_dma_timeout_count;
+volatile uint32_t lcd_spi_timeout_count;
+
+static uint64_t transfer_deadline(size_t n)
+{
+    /* 50 ms slack plus 4x wire time, including full-frame transfers. */
+    uint64_t wire_us = (uint64_t)n * 8000000u / (lcd_baud ? lcd_baud : 10000000u);
+    return time_us_64() + 50000u + 4u * wire_us;
+}
+
+static bool spi_finish(uint64_t deadline)
+{
+    while (spi_is_busy(LCD_SPI)) {
+        if (time_us_64() >= deadline) return false;
+        tight_loop_contents();
+    }
+    /* As in Pico SDK spi_write_blocking: RX is irrelevant for this LCD.
+     * FIFO overflow does not stop shifting. Drain after TX, clear overrun. */
+    while (spi_is_readable(LCD_SPI)) {
+        (void)spi_get_hw(LCD_SPI)->dr;
+        if (time_us_64() >= deadline) return false;
+    }
+    spi_get_hw(LCD_SPI)->icr = SPI_SSPICR_RORIC_BITS;
+    return true;
+}
+
+static bool write_poll(const uint8_t *src, size_t n)
+{
+    uint64_t deadline = transfer_deadline(n);
+    for (size_t i = 0; i < n; ++i) {
+        while (!spi_is_writable(LCD_SPI)) {
+            if (time_us_64() >= deadline) return false;
+            tight_loop_contents();
+        }
+        spi_get_hw(LCD_SPI)->dr = src[i];
+    }
+    return spi_finish(deadline);
+}
+
+#if LCD_USE_DMA
+#define LCD_DMA_CHUNK_BYTES 2048u
+static uint8_t dma_strip[LCD_DMA_CHUNK_BYTES] __attribute__((aligned(4)));
+static int lcd_dma_tx = -1;
+static bool lcd_dma_enabled;
+static bool abort_pending;
+static dma_channel_config lcd_tx_config;
+
+static void lcd_dma_init(void)
+{
+    /* Claim exactly one free channel; leave the ADC's DMA alone. */
+    lcd_dma_tx = dma_claim_unused_channel(false);
+    if (lcd_dma_tx < 0) return;
+    lcd_tx_config = dma_channel_get_default_config((uint)lcd_dma_tx);
+    channel_config_set_transfer_data_size(&lcd_tx_config, DMA_SIZE_8);
+    channel_config_set_read_increment(&lcd_tx_config, true);
+    channel_config_set_write_increment(&lcd_tx_config, false);
+    channel_config_set_dreq(&lcd_tx_config, spi_get_dreq(LCD_SPI, true));
+    channel_config_set_chain_to(&lcd_tx_config, (uint)lcd_dma_tx);
+    lcd_dma_enabled = true;
+}
+
+static void lcd_dma_stop(void)
+{
+    uint ch = (uint)lcd_dma_tx;
+    lcd_dma_enabled = false; /* stay in polling mode until reboot */
+    /* Stop SPI DMA requests, then disable the channel before aborting.
+     * RP2350-E5: clear EN before ABORT; no other channel is chained. */
+    spi_get_hw(LCD_SPI)->dmacr = 0;
+    hw_clear_bits(&dma_hw->ch[ch].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
+    dma_hw->abort = 1u << ch;
+    uint64_t deadline = time_us_64() + 5000u;
+    while (dma_channel_is_busy(ch) && time_us_64() < deadline)
+        tight_loop_contents();
+    abort_pending = dma_channel_is_busy(ch);
+    /* Retain the channel claim, even after abort, for the rest of this boot. */
+}
+
+static bool lcd_dma_write(const void *src, size_t n)
+{
+    uint64_t deadline = transfer_deadline(n);
+    uint ch = (uint)lcd_dma_tx;
+    dma_channel_configure(ch, &lcd_tx_config, &spi_get_hw(LCD_SPI)->dr,
+                          src, (uint32_t)n, true);
+    while (dma_channel_is_busy(ch)) {
+        if (time_us_64() >= deadline) goto timeout;
+        tight_loop_contents();
+    }
+    if (dma_hw->ch[ch].ctrl_trig & DMA_CH0_CTRL_TRIG_AHB_ERROR_BITS)
+        goto timeout;
+    if (!spi_finish(deadline)) goto timeout;
+    return true;
+timeout:
+    ++lcd_dma_timeout_count;
+    lcd_dma_stop();
+    return false;
+}
+#endif
 
 static inline uint16_t wire_color(uint16_t c)
 {
@@ -45,52 +170,141 @@ static void output_pin(uint pin, bool level)
     gpio_set_dir(pin, GPIO_OUT);
 }
 
-/* CS must already be low. spi_write_blocking waits for the transfer to finish. */
-static void command_selected(uint8_t cmd, const uint8_t *data, size_t n)
+static inline void lcd_select(void)
+{
+#if !LCD_KEEP_SELECTED
+    gpio_put(LCD_CS, 0);
+#endif
+}
+
+static inline void lcd_deselect(void)
+{
+#if !LCD_KEEP_SELECTED
+    gpio_put(LCD_CS, 1);
+#endif
+}
+
+/* Every command/data boundary waits until the last clock edge. */
+static bool command_selected(uint8_t cmd, const uint8_t *data, size_t n)
 {
     gpio_put(LCD_DC, 0);
-    spi_write_blocking(LCD_SPI, &cmd, 1);
+    if (!write_poll(&cmd, 1)) return false;
     if (n) {
         gpio_put(LCD_DC, 1);
-        spi_write_blocking(LCD_SPI, data, n);
+        if (!write_poll(data, n)) return false;
     }
+    return true;
 }
 
-static void command(uint8_t cmd, const uint8_t *data, size_t n)
+static bool command(uint8_t cmd, const uint8_t *data, size_t n)
 {
-    gpio_put(LCD_CS, 0);
-    command_selected(cmd, data, n);
-    gpio_put(LCD_CS, 1);
+    lcd_select();
+    bool ok = command_selected(cmd, data, n);
+    lcd_deselect();
+    return ok;
 }
 
-/* Program inclusive address bounds; leave CS low for pixel stream. */
-static void window_begin(int x, int y, int w, int h)
+static bool window_begin(int x, int y, int w, int h)
 {
     int x1 = x + w - 1, y1 = y + h - 1;
     uint8_t col[] = {x >> 8, x & 255, x1 >> 8, x1 & 255};
     uint8_t row[] = {y >> 8, y & 255, y1 >> 8, y1 & 255};
-    gpio_put(LCD_CS, 0);
-    command_selected(0x2A, col, sizeof col);
-    command_selected(0x2B, row, sizeof row);
-    command_selected(0x2C, NULL, 0);
+    lcd_select();
+    if (!command_selected(0x2A, col, sizeof col) ||
+        !command_selected(0x2B, row, sizeof row) ||
+        !command_selected(0x2C, NULL, 0)) return false;
     gpio_put(LCD_DC, 1);
+    return true;
 }
 
-static void send_rect(int x, int y, int w, int h)
+static bool send_rect(int x, int y, int w, int h)
 {
-    window_begin(x, y, w, h);
+    if (!window_begin(x, y, w, h)) goto spi_failure;
+    const size_t row_bytes = (size_t)w * 2u;
+#if LCD_USE_DMA
+    if (lcd_dma_enabled) {
+        if (x == 0 && w == LCD_WIDTH) {
+            size_t n = row_bytes * (size_t)h;
+            if (!lcd_dma_write(&frame[y], n)) goto failure;
+            memcpy(&shown[y], &frame[y], n);
+        } else {
+            const int rows_per_chunk = (int)(sizeof dma_strip / row_bytes);
+            for (int j = y; j < y + h;) {
+                int rows = y + h - j;
+                if (rows > rows_per_chunk) rows = rows_per_chunk;
+                for (int k = 0; k < rows; ++k)
+                    memcpy(dma_strip + (size_t)k * row_bytes,
+                           &frame[j+k][x], row_bytes);
+                if (!lcd_dma_write(dma_strip, row_bytes * (size_t)rows))
+                    goto failure;
+                for (int k = 0; k < rows; ++k)
+                    memcpy(&shown[j+k][x], &frame[j+k][x], row_bytes);
+                j += rows;
+            }
+        }
+        lcd_deselect();
+        return true;
+    }
+#endif
     if (x == 0 && w == LCD_WIDTH) {
-        spi_write_blocking(LCD_SPI, (const uint8_t *)&frame[y],
-                           (size_t)w * h * 2u);
-        memcpy(&shown[y], &frame[y], (size_t)w * h * 2u);
+        size_t n = row_bytes * (size_t)h;
+        if (!write_poll((const uint8_t *)&frame[y], n)) goto spi_failure;
+        memcpy(&shown[y], &frame[y], n);
     } else {
         for (int j = y; j < y + h; ++j) {
-            spi_write_blocking(LCD_SPI, (const uint8_t *)&frame[j][x],
-                               (size_t)w * 2u);
-            memcpy(&shown[j][x], &frame[j][x], (size_t)w * 2u);
+            if (!write_poll((const uint8_t *)&frame[j][x], row_bytes))
+                goto spi_failure;
+            memcpy(&shown[j][x], &frame[j][x], row_bytes);
         }
     }
+    lcd_deselect();
+    return true;
+spi_failure:
+    ++lcd_spi_timeout_count;
+#if LCD_USE_DMA
+    if (lcd_dma_enabled) lcd_dma_stop();
+failure:
+#endif
+    /* Never trust the LCD cache after a partial/failed transaction. */
+    lcd_deselect();
+    shown_valid = false;
+    recovery_needed = true;
+    return false;
+}
+
+static bool panel_configure(void)
+{
+    /* Recovery resets the LCD serial parser, not game state or other DMA. */
     gpio_put(LCD_CS, 1);
+    lcd_baud = spi_init(LCD_SPI, LCD_SPI_HZ);
+    spi_set_format(LCD_SPI, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+    /* No RX DMA or receive-overrun IRQ is needed for write-only SPI. */
+    spi_get_hw(LCD_SPI)->imsc = 0;
+    gpio_set_function(LCD_SCK, GPIO_FUNC_SPI);
+    gpio_set_function(LCD_TX, GPIO_FUNC_SPI);
+    gpio_set_function(LCD_RX, GPIO_FUNC_SPI);
+    sleep_ms(10);
+    gpio_put(LCD_RST, 0);
+    sleep_ms(20);
+    gpio_put(LCD_RST, 1);
+    sleep_ms(120);
+#if LCD_KEEP_SELECTED
+    gpio_put(LCD_CS, 0);
+    sleep_ms(10);
+#endif
+    if (!command(0x01, NULL, 0)) return false;
+    sleep_ms(150);
+    if (!command(0x28, NULL, 0) ||
+        !command(0xC0, (uint8_t[]){0x23}, 1) ||
+        !command(0xC1, (uint8_t[]){0x10}, 1) ||
+        !command(0xC5, (uint8_t[]){0x3E,0x28}, 2) ||
+        !command(0xC7, (uint8_t[]){0x86}, 1) ||
+        !command(0x36, (uint8_t[]){LCD_MADCTL}, 1) ||
+        !command(0x3A, (uint8_t[]){0x55}, 1) ||
+        !command(0xB1, (uint8_t[]){0x00,0x18}, 2) ||
+        !command(0x13, NULL, 0) || !command(0x11, NULL, 0)) return false;
+    sleep_ms(120);
+    return true;
 }
 
 void lcd_init(void)
@@ -99,38 +313,14 @@ void lcd_init(void)
     output_pin(LCD_CS, 1);
     output_pin(LCD_DC, 1);
     output_pin(LCD_RST, 1);
-    spi_init(LCD_SPI, LCD_SPI_HZ);
-    spi_set_format(LCD_SPI, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
-    gpio_set_function(LCD_SCK, GPIO_FUNC_SPI);
-    gpio_set_function(LCD_TX, GPIO_FUNC_SPI);
-    gpio_set_function(LCD_RX, GPIO_FUNC_SPI);
-
-    sleep_ms(10);
-    gpio_put(LCD_RST, 0);
-    sleep_ms(20);
-    gpio_put(LCD_RST, 1);
-    sleep_ms(120);
-    command(0x01, NULL, 0); /* software reset */
-    sleep_ms(150);
-    command(0x28, NULL, 0); /* display off */
-
-    /* Common ILI9341 panel power, VCOM, and frame-rate settings. */
-    command(0xC0, (uint8_t[]){0x23}, 1);
-    command(0xC1, (uint8_t[]){0x10}, 1);
-    command(0xC5, (uint8_t[]){0x3E,0x28}, 2);
-    command(0xC7, (uint8_t[]){0x86}, 1);
-    command(0x36, (uint8_t[]){LCD_MADCTL}, 1);
-    command(0x3A, (uint8_t[]){0x55}, 1); /* RGB565 */
-    command(0xB1, (uint8_t[]){0x00,0x18}, 2);
-    command(0x13, NULL, 0); /* normal display mode */
-    command(0x11, NULL, 0); /* sleep out */
-    sleep_ms(120);
+#if LCD_USE_DMA
+    lcd_dma_init();
+#endif
     initialized = true;
     shown_valid = false;
+    recovery_needed = true;
     lcd_clear(0x0000);
     lcd_update();
-    command(0x29, NULL, 0); /* display on */
-    sleep_ms(20);
 }
 
 void lcd_clear(uint16_t color)
@@ -302,25 +492,77 @@ static bool tile_changed(int tx, int ty)
     return false;
 }
 
+/* Invalidate the LCD cache without transferring the current frame.
+ * The next lcd_update() sends the complete newly rendered framebuffer.
+ * Call from the same core as all other LCD functions. */
+void lcd_force_full_refresh(void)
+{
+    shown_valid = false;
+}
+
 void lcd_update(void)
 {
     if (!initialized) return;
-    if (!shown_valid) {
-        send_rect(0, 0, LCD_WIDTH, LCD_HEIGHT);
+    last_update_us=time_us_64();
+#if LCD_USE_DMA
+    if (abort_pending) {
+        /* A pathological abort must not turn into another infinite wait. */
+        if (dma_channel_is_busy((uint)lcd_dma_tx)) return;
+        abort_pending = false;
+    }
+#endif
+    if (recovery_needed) {
+        if (!panel_configure()) { ++lcd_spi_timeout_count; return; }
+        if (!send_rect(0, 0, LCD_WIDTH, LCD_HEIGHT)) return;
+        if (!command(0x29, NULL, 0)) {
+            ++lcd_spi_timeout_count;
+            shown_valid = false;
+            return;
+        }
+        recovery_needed = false;
         shown_valid = true;
+        updates_since_full=0;
+        sleep_ms(20);
         return;
     }
-    /* Compare final images, not individual drawing operations. Clearing and
-       redrawing each game frame therefore does not dirty the entire display. */
+    if (!shown_valid || ++updates_since_full >= LCD_FULL_REFRESH_FRAMES) {
+        shown_valid = send_rect(0, 0, LCD_WIDTH, LCD_HEIGHT);
+        if(shown_valid)updates_since_full=0;
+        return;
+    }
+    /* Exact comparison (no checksum collision risk). One 20-bit mask per
+     * tile row, 60 bytes total. Merge horizontal runs and extend down through
+     * rows where every tile of that run is dirty. No clean tiles are sent. */
+    _Static_assert(TX < 32, "Tile mask width must fit uint32_t");
+    uint32_t dirty[TY] = {0};
+    for (int ty = 0; ty < TY; ++ty)
+        for (int tx = 0; tx < TX; ++tx)
+            if (tile_changed(tx, ty)) dirty[ty] |= 1u << tx;
+
     for (int ty = 0; ty < TY; ++ty) {
         int tx = 0;
         while (tx < TX) {
-            if (!tile_changed(tx, ty)) { ++tx; continue; }
+            if (!(dirty[ty] & (1u << tx))) { ++tx; continue; }
             int start = tx++;
-            while (tx < TX && tile_changed(tx, ty)) ++tx;
-            send_rect(start*TILE, ty*TILE, (tx-start)*TILE, TILE);
+            while (tx < TX && (dirty[ty] & (1u << tx))) ++tx;
+            uint32_t mask = ((1u << (tx-start)) - 1u) << start;
+            int end = ty + 1;
+            while (end < TY && (dirty[end] & mask) == mask) ++end;
+            for (int row = ty; row < end; ++row) dirty[row] &= ~mask;
+            if (!send_rect(start*TILE, ty*TILE, (tx-start)*TILE, (end-ty)*TILE)) return;
         }
     }
 }
 
-void lcd_pc_service(void) { /* No PC display on physical hardware. */ }
+void lcd_pc_service(void) {
+    /* Core 0 calls this at the top of its main loop. Refresh static screens
+     * too, but avoid redundant full transfers while rendering actively. */
+    if(initialized&&time_us_64()-last_update_us>=LCD_IDLE_REFRESH_US) {
+        shown_valid=false;
+        lcd_update();
+    }
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif

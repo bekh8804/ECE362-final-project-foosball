@@ -21,6 +21,8 @@ void audio_play_death(void);
 void audio_set_charge(bool active, uint8_t amount);
 void audio_music_start_asteroid(void);
 void audio_music_stop(void);
+/* Core 0 preference: music only; sound effects remain enabled. */
+void audio_music_set_enabled(bool enabled);
 
 /* Foosball: strength is 0..255; UI and score cues are one-shot. */
 typedef enum {
@@ -30,8 +32,12 @@ typedef enum {
 } AudioFoosballCue;
 void audio_music_start_foosball(void);
 void audio_foosball_kick(uint8_t strength);
+void audio_chess_slam(uint8_t strength);
 void audio_foosball_bounce(uint8_t strength);
 void audio_foosball_cue(AudioFoosballCue cue);
+/* Shared match countdown: original E5/E6 audio cue; motor timing is separate. */
+void audio_countdown_beep(bool start);
+void audio_countdown_stop(void);
 
 /* Delivery Dash music is implemented by pwm.c. */
 void audio_music_start_delivery(void);
@@ -42,7 +48,18 @@ void audio_music_start_delivery(void);
 #define VIBRATION_PIN 22u
 #endif
 #ifndef VIBRATION_HZ
-#define VIBRATION_HZ 1000u
+#define VIBRATION_HZ 20000u
+#endif
+
+/* Optional idle rotation envelope; tune for the actual motor and supply. */
+#ifndef VIBRATION_COAST_MS
+#define VIBRATION_COAST_MS 150u
+#endif
+#ifndef VIBRATION_START_MS
+#define VIBRATION_START_MS 50u
+#endif
+#ifndef VIBRATION_START_DUTY
+#define VIBRATION_START_DUTY 100u
 #endif
 
 typedef enum {
@@ -60,6 +77,12 @@ typedef enum {
  * No sleeps, delays, or screen-update calls are needed. */
 void vibration_init(void);
 void vibration_play(VibrationEvent event, uint8_t duty, uint32_t ms);
+/* Enable a baseline (0 disables it without cancelling active event pulses).
+ * After all event pulses finish, coast at 0% before resuming the baseline.
+ * A new event preempts coasting. Stop clears both pulses and baseline. */
+void vibration_set_idle(uint8_t duty);
 void vibration_stop(void);
+/* Independent local preferences; configure from the game selector. */
+void vibration_set_preferences(bool idle_enabled,bool effects_enabled);
 
 #endif

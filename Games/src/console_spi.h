@@ -14,5 +14,7 @@ void lcd_line(int x0, int y0, int x1, int y1, uint16_t color);
 void lcd_fill_rect(int x, int y, int w, int h, uint16_t color);
 void lcd_draw_text(int x, int y, const char *text, uint16_t color, int scale);
 void lcd_update(void);
+/* Force the next lcd_update() to transmit every pixel. */
+void lcd_force_full_refresh(void);
 void lcd_pc_service(void); /* compatibility: no-op on hardware */
 #endif

@@ -12,6 +12,7 @@ enum Screen {
     FOOSBALL_MENU,
 
     DELIVERY_MENU,
+    CHESS_MENU_SCREEN,
 };
 
 extern enum Screen screen;

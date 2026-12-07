@@ -5,6 +5,7 @@
  * Delivery Dash: Thaid (driving remix).
  */
 #include "pwm.h"
+#include "Chess.h"
 
 #ifdef PWM_AUDIO_DISABLED
 /* Desktop simulator: build this same source with -DPWM_AUDIO_DISABLED. */
@@ -16,6 +17,8 @@ void vibration_play(VibrationEvent event, uint8_t duty, uint32_t ms)
     (void)ms;
 }
 void vibration_stop(void) {}
+void vibration_set_idle(uint8_t duty) { (void)duty; }
+void vibration_set_preferences(bool idle_enabled,bool effects_enabled) { (void)idle_enabled;(void)effects_enabled; }
 void audio_init(void) {}
 void audio_core1_init(void) {}
 void audio_play_shot(uint8_t charge) { (void)charge; }
@@ -25,11 +28,15 @@ void audio_play_death(void) {}
 void audio_set_charge(bool active, uint8_t amount) { (void)active; (void)amount; }
 void audio_music_start_asteroid(void) {}
 void audio_music_stop(void) {}
+void audio_music_set_enabled(bool enabled) { (void)enabled; }
 void audio_music_start_foosball(void) {}
 void audio_music_start_delivery(void) {}
 void audio_foosball_kick(uint8_t strength) { (void)strength; }
+void audio_chess_slam(uint8_t strength) { (void)strength; }
 void audio_foosball_bounce(uint8_t strength) { (void)strength; }
 void audio_foosball_cue(AudioFoosballCue cue) { (void)cue; }
+void audio_countdown_beep(bool start) { (void)start; }
+void audio_countdown_stop(void) {}
 #else
 
 #include <stdatomic.h>
@@ -49,7 +56,7 @@ void audio_foosball_cue(AudioFoosballCue cue) { (void)cue; }
 /* Motor PWM is independent of the speaker's audio sample IRQ.
  * A lightweight timer on the default SDK alarm pool expires pulses even
  * when the current game is no longer being updated. */
-#define VIBRATION_PWM_COUNTS 10000u
+#define VIBRATION_PWM_COUNTS 1000u
 #ifndef VIBRATION_PIN_2
 // GPIO22 (PWM3 A) and GPIO23 (PWM3 B) share the same counter.
 // Use the adjacent paired pin by default if VIBRATION_PIN is overridden.
@@ -67,6 +74,12 @@ static repeating_timer_t vibration_timer;
 static bool vibration_ready = false;
 static uint8_t vibration_output = 0;
 static uint vibration_slice;
+static uint8_t vibration_idle = 0;
+static bool vibration_idle_enabled = true;
+static bool vibration_effects_enabled = true;
+static bool vibration_was_pulsing = false;
+static uint64_t vibration_coast_until = 0;
+static uint64_t vibration_start_until = 0;
 
 // Called with the lock held. Independent pulse deadlines allow a stronger
 // short pulse to finish without prematurely silencing a weaker, longer one.
@@ -80,6 +93,30 @@ static void vibration_refresh(uint64_t now)
             pulse->duty = 0;
         if (pulse->duty > duty)
             duty = pulse->duty;
+    }
+
+    // Coast without drive once ALL overlapping event pulses expire.
+    // A new event always interrupts the coast immediately.
+    if (duty)
+    {
+        vibration_was_pulsing = true;
+        vibration_coast_until = 0;
+        vibration_start_until = 0;
+    }
+    else
+    {
+        if (vibration_was_pulsing)
+        {
+            vibration_was_pulsing = false;
+            vibration_coast_until = now + (uint64_t)VIBRATION_COAST_MS * 1000u;
+        }
+        if (vibration_idle)
+        {
+            if (now < vibration_start_until)
+                duty = VIBRATION_START_DUTY;
+            else if (now >= vibration_coast_until)
+                duty = vibration_idle;
+        }
     }
 
     if (duty != vibration_output)
@@ -159,6 +196,7 @@ void vibration_play(VibrationEvent event, uint8_t duty, uint32_t ms)
     if (duty > 100u) duty = 100u;
     critical_section_enter_blocking(&vibration_lock);
     uint64_t now = time_us_64();
+    if (!vibration_effects_enabled) { critical_section_exit(&vibration_lock); return; }
     VibrationPulse *pulse = &vibration_pulses[event];
     if (now >= pulse->end_us || duty >= pulse->duty)
     {
@@ -169,6 +207,55 @@ void vibration_play(VibrationEvent event, uint8_t duty, uint32_t ms)
     critical_section_exit(&vibration_lock);
 }
 
+void vibration_set_idle(uint8_t duty)
+{
+    if (!vibration_ready)
+        return;
+    if (duty > 100u) duty = 100u;
+    critical_section_enter_blocking(&vibration_lock);
+    uint64_t now = time_us_64();
+    if (!vibration_idle_enabled) duty = 0;
+    if (duty != vibration_idle)
+    {
+        // Only kick when entering idle from a genuinely undriven state.
+        if (duty && !vibration_idle && !vibration_output)
+        {
+            vibration_start_until = now + (uint64_t)VIBRATION_START_MS * 1000u;
+            vibration_coast_until = 0;
+        }
+        if (!duty)
+        {
+            vibration_start_until = 0;
+            vibration_coast_until = 0;
+        }
+        vibration_idle = duty;
+    }
+    vibration_refresh(now);
+    critical_section_exit(&vibration_lock);
+}
+
+/* Global preferences survive game transitions, but not a reboot.
+ * Called from the game selector, where no game requests an idle baseline. */
+void vibration_set_preferences(bool idle_enabled,bool effects_enabled)
+{
+    if (!vibration_ready) {
+        vibration_idle_enabled=idle_enabled;
+        vibration_effects_enabled=effects_enabled;
+        return;
+    }
+    critical_section_enter_blocking(&vibration_lock);
+    vibration_idle_enabled=idle_enabled;
+    vibration_effects_enabled=effects_enabled;
+    if (!idle_enabled) {
+        vibration_idle=0;
+        vibration_start_until=0;
+        vibration_coast_until=0;
+    }
+    if (!effects_enabled) memset(vibration_pulses,0,sizeof vibration_pulses);
+    vibration_refresh(time_us_64());
+    critical_section_exit(&vibration_lock);
+}
+
 void vibration_stop(void)
 {
     if (!vibration_ready)
@@ -176,6 +263,9 @@ void vibration_stop(void)
 
     critical_section_enter_blocking(&vibration_lock);
     memset(vibration_pulses, 0, sizeof(vibration_pulses));
+    vibration_idle = 0;
+    vibration_was_pulsing = false;
+    vibration_coast_until = vibration_start_until = 0;
     vibration_refresh(time_us_64());
     critical_section_exit(&vibration_lock);
 }
@@ -322,7 +412,12 @@ typedef struct {
  * load/store only, no spinlocks, no FIFO stalls, no allocations in IRQ. */
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "Audio needs lock-free 32-bit atomics");
 static _Atomic uint32_t shot_cmd, explosion_cmd, damage_cmd, music_cmd;
-static _Atomic uint32_t fb_kick_cmd, fb_bounce_cmd, fb_cue_cmd;
+static _Atomic uint32_t fb_kick_cmd, fb_bounce_cmd, fb_cue_cmd, countdown_cmd;
+static _Atomic uint32_t chess_slam_cmd;
+static uint32_t seen_chess_slam;
+static uint32_t seen_countdown;
+static uint16_t countdown_tone_ms;
+static Voice countdown_voice;
 static _Atomic uint32_t charge_cmd; /* 0 = off, 1..256 = active amount + 1 */
 static uint32_t seen_shot, seen_explosion, seen_damage, seen_music;
 static uint32_t seen_fb_kick, seen_fb_bounce, seen_fb_cue;
@@ -357,17 +452,34 @@ void audio_set_charge(bool active, uint8_t amount)
     atomic_store_explicit(&charge_cmd, active ? (uint32_t)amount + 1u : 0u,
                           memory_order_release);
 }
-void audio_music_start_asteroid(void) { publish(&music_cmd, 1); }
+/* Preference and playback requests are produced on core 0 only.
+ * Stop uses the existing atomic music mailbox, never an SFX mailbox.
+ * Re-enabling music permits the next game to start its own soundtrack. */
+static bool background_music_enabled = true;
+static void music_request(uint8_t track)
+{
+    if (background_music_enabled) publish(&music_cmd, track);
+}
+void audio_music_start_asteroid(void) { music_request(1); }
 void audio_music_stop(void) { publish(&music_cmd, 0); }
-void audio_music_start_foosball(void) { publish(&music_cmd, 2); }
-void audio_music_start_delivery(void) { publish(&music_cmd, 3); }
+void audio_music_start_foosball(void) { music_request(2); }
+void audio_music_start_delivery(void) { music_request(3); }
+void audio_music_set_enabled(bool enabled)
+{
+    background_music_enabled = enabled;
+    if (!enabled) audio_music_stop();
+}
 void audio_foosball_kick(uint8_t strength) { publish(&fb_kick_cmd, strength); }
+void audio_chess_slam(uint8_t strength) { publish(&chess_slam_cmd, strength); }
 void audio_foosball_bounce(uint8_t strength) { publish(&fb_bounce_cmd, strength); }
 void audio_foosball_cue(AudioFoosballCue cue) {
     if ((unsigned)cue <= AUDIO_FB_LOSE) publish(&fb_cue_cmd, (uint8_t)cue);
 }
 
 static inline uint32_t hz_step(uint32_t hz) { return hz * PHASE_PER_HZ; }
+void audio_countdown_beep(bool start) { publish(&countdown_cmd, start ? 2u : 1u); }
+void audio_countdown_stop(void) { publish(&countdown_cmd, 0); }
+
 static inline int voice_sample(Voice *v)
 {
     /* Slew volume by one PWM amplitude unit per sample to suppress clicks. */
@@ -601,6 +713,17 @@ static void control_tick(void)
         unsigned a = cmd & 255u;
         start_effect(&fb_kick, TRIANGLE, 360u + a, 95, 65u + a/5u, 55u + a/10u);
     }
+    /* Reuse the kick voice; Chess and Foosball never run together. */
+    cmd = atomic_load_explicit(&chess_slam_cmd, memory_order_acquire);
+    if(cmd!=seen_chess_slam) {
+        seen_chess_slam=cmd;
+        unsigned a=cmd&255u;
+        start_effect(&fb_kick,TRIANGLE,330u-a*130u/255u,
+                     125u-a*25u/255u,65u+a*155u/255u,42u+a*62u/255u);
+        /* Add the sharp wooden crack and a little rattle on forceful slams. */
+        if(a>=48u)start_effect(&fb_bounce,NOISE,950u-a*340u/255u,
+                               170u,22u+a*65u/255u,8u+a*43u/255u);
+    }
     cmd = atomic_load_explicit(&fb_bounce_cmd, memory_order_acquire);
     if (cmd != seen_fb_bounce) {
         seen_fb_bounce = cmd;
@@ -616,6 +739,27 @@ static void control_tick(void)
             cue_id = next; cue_index = 0; cue_ms = 0; cue_active = true;
         }
     }
+    /* Replay the original Foosball countdown/kickoff note, duration and
+     * six-ms release on an independent voice (no score-jingle suppression).
+     * Motor pulse durations are independent of these audio durations. */
+    cmd = atomic_load_explicit(&countdown_cmd, memory_order_acquire);
+    if (cmd != seen_countdown) {
+        seen_countdown = cmd;
+        uint8_t kind = (uint8_t)cmd;
+        if (kind == 1u || kind == 2u) {
+            AudioFoosballCue id = kind == 2u ? AUDIO_FB_START : AUDIO_FB_COUNTDOWN;
+            const CueNote *n = &cues[id][0];
+            countdown_tone_ms = (uint16_t)n->ticks * 10u;
+            countdown_voice.wave = id == AUDIO_FB_START ? PULSE : TRIANGLE;
+            countdown_voice.step = note_steps[n->note];
+            countdown_voice.target = 72u;
+        } else {
+            countdown_tone_ms = 0;
+            countdown_voice.target = 0;
+        }
+    }
+    if (countdown_tone_ms && (--countdown_tone_ms == 6u || countdown_tone_ms == 0u))
+        countdown_voice.target = 0;
     cue_tick();
     tick_effect(&fb_kick);
     tick_effect(&fb_bounce);
@@ -629,7 +773,7 @@ static void control_tick(void)
 
 /* SDK calls this from a hardware alarm IRQ on core 1, every 40 us.
  * Audio control is updated only every 25 samples; the fast path is
- * eleven table lookups, phase additions, gains and a single CC write. */
+ * twelve table lookups, phase additions, gains and a single CC write. */
 static bool __not_in_flash_func(audio_sample_irq)(repeating_timer_t *timer)
 {
     (void)timer;
@@ -640,7 +784,7 @@ static bool __not_in_flash_func(audio_sample_irq)(repeating_timer_t *timer)
                 voice_sample(&explosion.v) + voice_sample(&damage.v) +
                 voice_sample(&charge_voice) + voice_sample(&fb_kick.v) +
                 voice_sample(&fb_bounce.v) + voice_sample(&fb_cue.v) +
-                voice_sample(&music_hat.v);
+                voice_sample(&music_hat.v) + voice_sample(&countdown_voice);
     mixed = mixed * MASTER_VOLUME / 100;
     int cc = PWM_CENTER + mixed;
     if (cc < 0) cc = 0;
@@ -683,10 +827,15 @@ void audio_core1_init(void)
     installed = true;
 }
 
+/* Extra stack for the recursive chess search and audio IRQ frames. */
+static uint32_t __attribute__((aligned(8))) audio_core1_stack[4096];
+
 static void audio_core1_main(void)
 {
     audio_core1_init();
-    for (;;) __wfi(); /* Wake for the next audio IRQ; no busy polling. */
+    for (;;) {
+        if (!chess_ai_core1_work()) __wfi();
+    }
 }
 
 void audio_init(void)
@@ -694,6 +843,7 @@ void audio_init(void)
     if (launched) return;
     vibration_init(); // Start the motor output safely off at console startup.
     launched = true;
-    multicore_launch_core1(audio_core1_main);
+    multicore_launch_core1_with_stack(audio_core1_main, audio_core1_stack,
+                                      sizeof audio_core1_stack);
 }
 #endif

@@ -18,6 +18,7 @@
 #endif
 
 #include "Foosball.h"
+#include "Chess.h"
 #include "Delivery.h"
 #include "asteroid.h"
 #include "screen.h"
@@ -43,14 +44,13 @@
 
 #define POT1_PIN 26
 #define POT2_PIN 27
-#define BUTTON_EDGE GPIO_IRQ_EDGE_RISE
 #define ANALOG_PERIOD_US 5000u
 
 #define DEADZONE_ENTER 200
 #define DEADZONE_EXIT  150
 
 // MENU PARAM
-#define NUM_GAMES 3
+#define NUM_GAMES 4
 
 // PINK THEME
 #define MENU_BG          0xFF3D
@@ -62,11 +62,11 @@
 #define MENU_SELECTED_TEXT 0xFFFF
 #define MENU_HEADER_TEXT 0x822C
 
-#define MENU_X        24
-#define MENU_Y        60
-#define MENU_WIDTH    272
-#define MENU_HEIGHT   40
-#define MENU_SPACING  48
+#define MENU_TILE      86
+#define MENU_X         62
+#define MENU_Y         38
+#define MENU_STEP_X    110
+#define MENU_STEP_Y    90
 #define GAME_PERIOD_US 16667u
 #define GAME_DT        (GAME_PERIOD_US / 1000000.0f)
 
@@ -98,7 +98,8 @@ typedef enum {
 const char *gameList[NUM_GAMES] = {
     "Asteroid",
     "Delivery Dash",
-    "Foosball"
+    "Foosball",
+    "Chess"
 };
 
 // Global Var
@@ -113,7 +114,10 @@ enum Screen screen = SELECTOR;
 // Menu Selector
 volatile int lastPressed = 0;
 int menuCurrentSelect = 0;
-int menuLength = 5;
+static bool haptics_menu=false;
+static bool idle_rotation_enabled=true, vibration_effects_enabled=true;
+static bool background_music_enabled=true;
+int menuLength = NUM_GAMES;
 const char** menuList;
 
 // Input Potentiometers/Joystick
@@ -161,18 +165,53 @@ static void game_alarm_isr(uint alarm_num)
     );
 }
 
+#define BUTTON_DEBOUNCE_US 25000u
+static volatile uint8_t stable_buttons;
+static uint8_t raw_buttons;
+static uint8_t armed_buttons;
+static bool buttons_enabled;
+static uint32_t button_changed[5];
+
+// Accept the first press immediately; require a stable release before rearming.
+// Called from the existing 5 ms analog timer ISR.
+static void buttons_sample(void)
+{
+    if (!buttons_enabled) return;
+    const uint pins[5] = {BT1_PIN, BT2_PIN, BT3_PIN, BT4_PIN, JOY_SW_PIN};
+    uint32_t now = (uint32_t)time_us_64();
+    for (unsigned i = 0; i < 5; i++) {
+        uint8_t mask = (uint8_t)(1u << i);
+        bool raw = gpio_get(pins[i]);
+        if (i == 4) raw = !raw;  // Joystick switch is active low.
+
+        if (raw != ((raw_buttons & mask) != 0)) {
+            if (raw) raw_buttons |= mask;
+            else raw_buttons &= (uint8_t)~mask;
+            button_changed[i] = now;
+        }
+
+        // Ignore held or unsettled buttons until a stable release is seen.
+        if (!(armed_buttons & mask)) {
+            if (!raw && (uint32_t)(now - button_changed[i]) >= BUTTON_DEBOUNCE_US)
+                armed_buttons |= mask;
+            continue;
+        }
+
+        if (raw) {
+            if (!(stable_buttons & mask)) {
+                stable_buttons |= mask;
+                lastPressed = (int)i + 1;
+            }
+        } else if ((stable_buttons & mask) &&
+                   (uint32_t)(now - button_changed[i]) >= BUTTON_DEBOUNCE_US) {
+            stable_buttons &= (uint8_t)~mask;
+        }
+    }
+}
+
 bool button_pressed(int button)
 {
-    switch (button)
-    {
-        case 1: return gpio_get(BT1_PIN);
-        case 2: return gpio_get(BT2_PIN);
-        case 3: return gpio_get(BT3_PIN);
-        case 4: return gpio_get(BT4_PIN);
-        case 5: return !gpio_get(JOY_SW_PIN);
-
-        default: return false;
-    }
+    return button>=1&&button<=5&&(stable_buttons&(1u<<(button-1)))!=0;
 }
 
 static void game_timer_init(void)
@@ -210,49 +249,11 @@ void pb_init()
 
     gpio_init(JOY_SW_PIN);
     gpio_set_dir(JOY_SW_PIN, GPIO_IN);
-    //gpio_pull_up(JOY_SW_PIN);
-    //gpio_pull_up(BT1_PIN);
-    //gpio_pull_up(BT2_PIN);
-    //gpio_pull_up(BT3_PIN);
-    //gpio_pull_up(BT4_PIN);
-}
-
-void pb_isr(uint gpio, uint32_t events)
-{
-    if (!(events & BUTTON_EDGE))
-        return;
-
-    switch (gpio)
-    {
-        case BT1_PIN:
-            lastPressed = 1;
-            break;
-
-        case BT2_PIN:
-            lastPressed = 2;
-            break;
-
-        case BT3_PIN:
-            lastPressed = 3;
-            break;
-
-        case BT4_PIN:
-            lastPressed = 4;
-            break;
-
-        case JOY_SW_PIN:
-            lastPressed = 5;
-            break;
-    }
-}
-
-void pb_irq_init()
-{
-    gpio_set_irq_enabled_with_callback(BT1_PIN, BUTTON_EDGE, true, &pb_isr);
-    gpio_set_irq_enabled(BT2_PIN, BUTTON_EDGE, true);
-    gpio_set_irq_enabled(BT3_PIN, BUTTON_EDGE, true);
-    gpio_set_irq_enabled(BT4_PIN, BUTTON_EDGE, true);
-    gpio_set_irq_enabled(JOY_SW_PIN, GPIO_IRQ_EDGE_FALL, true);
+    gpio_pull_up(JOY_SW_PIN); // Active-low joystick switch.
+    gpio_pull_down(BT1_PIN); // Active-high face buttons.
+    gpio_pull_down(BT2_PIN);
+    gpio_pull_down(BT3_PIN);
+    gpio_pull_down(BT4_PIN);
 }
 
 // JOYSTICK AND POTENTIOMETERS
@@ -297,6 +298,7 @@ void analog_callback(int channel, int value, AnalogEvent event)
 
 static void analog_isr(uint alarm_num)
 {
+    buttons_sample();
     // Fixed-period schedule, skipping missed deadlines.
     do {
         nextAnalogAlarm = delayed_by_us(nextAnalogAlarm, ANALOG_PERIOD_US);
@@ -400,77 +402,138 @@ void menu_select_up()
     audio_foosball_cue(AUDIO_FB_CLICK);
 }
 
-void printMenu()
+static void menu_outline(int x, int y, int w, int h, uint16_t color)
+{
+    lcd_fill_rect(x,y,w,1,color);
+    lcd_fill_rect(x,y+h-1,w,1,color);
+    lcd_fill_rect(x,y,1,h,color);
+    lcd_fill_rect(x+w-1,y,1,h,color);
+}
+
+static void menu_center_text(int cx, int y, const char *text, uint16_t color, int scale)
+{
+    lcd_draw_text(cx-(int)strlen(text)*6*scale/2,y,text,color,scale);
+}
+
+static void menu_icon(int i, int cx, int cy)
+{
+    // Each icon has a colored field. Reuse the actual game drawing routines.
+    static const uint16_t fields[NUM_GAMES] = {0x18C8, 0xAD75, 0x356B, 0x5A65};
+    lcd_fill_rect(cx-31,cy-26,62,52,fields[i]);
+    switch(i) {
+        case 0: draw_ship_icon(cx,cy+1,2,0x07FF); break;
+        case 1: delivery_draw_icon(cx,cy); break;
+        case 2: foosball_draw_icon(cx,cy,23); break;
+        case 3: chess_draw_icon(cx,cy); break;
+    }
+}
+
+static void print_haptics_menu(void)
 {
     lcd_clear(MENU_BG);
-
-    // Header
-    lcd_fill_rect(0, 0, 320, 46, MENU_PANEL);
-
-    lcd_draw_text(142, 8, "Haitham Player 420", MENU_TEXT, 1);
-    lcd_draw_text(94, 22, "GAME SELECT", MENU_INACTIVE, 2);
-
-    // Menu options
-    for (int i = 0; i < menuLength; i++)
-    {
-        int y = MENU_Y + i * MENU_SPACING;
-        bool selected = (i + 1 == menuCurrentSelect);
-
-        uint16_t bg = selected ? MENU_SELECTED : MENU_PANEL;
-        uint16_t fg = selected ? MENU_TEXT : MENU_INACTIVE;
-
-        lcd_fill_rect(
-            MENU_X, y,
-            MENU_WIDTH, MENU_HEIGHT,
-            bg
-        );
-
-        // Center game name (assuming 6x8 bitmap font)
-        int textWidth = strlen(menuList[i]) * 6 * 2;
-        int textX = (320 - textWidth) / 2;
-
-        lcd_draw_text(
-            textX, y + 12,
-            menuList[i], fg, 1
-        );
-
-        // Selection indicator
-        if (selected)
-        {
-            lcd_draw_text(
-                MENU_X + 12, y + 12,
-                ">", MENU_TEXT, 1
-            );
-        }
-    }
-
-    // Footer
-    lcd_fill_rect(0, 216, 320, 24, MENU_PANEL);
-
-    lcd_draw_text(
-        40, 224,
-        "BT1/2: MOVE    BT4: SELECT",
-        MENU_TEXT, 1
-    );
-
+    lcd_fill_rect(0,0,320,34,MENU_PANEL);
+    menu_center_text(160,5,"AnalogPlayer420",MENU_INACTIVE,2);
+    menu_center_text(160,23,"CONSOLE SETTINGS",MENU_INACTIVE,1);
+    lcd_fill_rect(24,43,272,49,MENU_PANEL);
+    lcd_fill_rect(24,99,272,49,MENU_PANEL);
+    lcd_fill_rect(24,155,272,49,MENU_PANEL);
+    menu_center_text(160,49,"BT1: Idle rotation",MENU_INACTIVE,2);
+    menu_center_text(160,74,idle_rotation_enabled?"ON - responsive":"OFF - save battery",MENU_INACTIVE,1);
+    menu_center_text(160,105,"BT2: Vibration effects",MENU_INACTIVE,2);
+    menu_center_text(160,130,vibration_effects_enabled?"ON":"OFF",MENU_INACTIVE,1);
+    menu_center_text(160,161,"BT4: Game music",MENU_INACTIVE,2);
+    menu_center_text(160,186,background_music_enabled?"ON":"OFF - SFX still on",MENU_INACTIVE,1);
+    lcd_fill_rect(0,218,320,22,MENU_PANEL);
+    menu_center_text(160,225,"BT3 / JOY PUSH: Back",MENU_INACTIVE,1);
     lcd_update();
+}
+
+static void draw_selector_frame(void)
+{
+    lcd_clear(MENU_BG);
+    lcd_fill_rect(0,0,320,34,MENU_PANEL);
+    menu_center_text(160,5,"AnalogPlayer420",MENU_INACTIVE,2);
+    menu_center_text(160,23,"GAME SELECT",MENU_INACTIVE,1);
+
+    for(int i=0;i<menuLength && i<NUM_GAMES;i++) {
+        int x=MENU_X+(i%2)*MENU_STEP_X;
+        int y=MENU_Y+(i/2)*MENU_STEP_Y;
+        bool selected=(i+1==menuCurrentSelect);
+        lcd_fill_rect(x,y,MENU_TILE,MENU_TILE,selected?MENU_SELECTED:MENU_PANEL);
+        menu_outline(x,y,MENU_TILE,MENU_TILE,selected?MENU_SELECTED:MENU_BORDER);
+        if(selected)menu_outline(x+2,y+2,MENU_TILE-4,MENU_TILE-4,MENU_TEXT);
+        menu_icon(i,x+MENU_TILE/2,y+32);
+        menu_center_text(x+MENU_TILE/2,y+69,menuList[i],selected?MENU_TEXT:MENU_INACTIVE,1);
+    }
+    lcd_fill_rect(0,218,320,22,MENU_PANEL);
+    menu_center_text(160,220,"JOY / BT1,2: MOVE  BT4: SELECT",MENU_INACTIVE,1);
+    menu_center_text(160,230,"BT3: SETTINGS",MENU_INACTIVE,1);
+}
+
+void printMenu()
+{
+    if(haptics_menu){print_haptics_menu();return;}
+    draw_selector_frame();
+    lcd_update();
+}
+
+// Joystick moves spatially within the grid; buttons retain previous/next.
+static void selector_move_grid(int dx, int dy)
+{
+    if(screen!=SELECTOR||haptics_menu) return;
+    int i=menuCurrentSelect-1;
+    int x=i%2+dx,y=i/2+dy;
+    if(x<0||x>1||y<0||y>1) return;
+    int next=y*2+x+1;
+    if(next>menuLength||next==menuCurrentSelect) return;
+    menuCurrentSelect=next;
+    audio_foosball_cue(AUDIO_FB_CLICK);
+    printMenu();
 }
 
 void selectorMenu(const char **list, int listLength)
 {
+    uint32_t irq = save_and_disable_interrupts();
+    buttons_enabled = false;
+    restore_interrupts(irq);
     screen = SELECTOR;
 
     menuList = list;
     menuLength = listLength;
     menuCurrentSelect = 1;
+    haptics_menu=false;
 
     printMenu();
+
+    // Discard boot/previous-game events; arm buttons only after release.
+    irq = save_and_disable_interrupts();
+    lastPressed = 0;
+    stable_buttons = raw_buttons = armed_buttons = 0;
+    uint32_t now = (uint32_t)time_us_64();
+    for (unsigned i = 0; i < 5; ++i) button_changed[i] = now;
+    analogEventMask = analogReleaseMask = 0;
+    buttons_enabled = true;
+    restore_interrupts(irq);
 }
 
 void selector_update(int button)
 {
     // Ignore queued selector input once a game has been opened.
     if (screen != SELECTOR) return;
+    if(haptics_menu) {
+        if(button==1) idle_rotation_enabled=!idle_rotation_enabled;
+        else if(button==2) vibration_effects_enabled=!vibration_effects_enabled;
+        else if(button==4) {
+            background_music_enabled=!background_music_enabled;
+            audio_music_set_enabled(background_music_enabled);
+        }
+        else if(button==3||button==5) haptics_menu=false;
+        else return;
+        vibration_set_preferences(idle_rotation_enabled,vibration_effects_enabled);
+        audio_foosball_cue(AUDIO_FB_CLICK);
+        printMenu();return;
+    }
+    if(button==3){haptics_menu=true;printMenu();return;}
 
     if(button == 1)
     {
@@ -500,6 +563,11 @@ void selector_update(int button)
             case 3:
                 screen = FOOSBALL_MENU;
                 foosball_init(now_ms);
+                break;
+
+            case 4:
+                screen = CHESS_MENU_SCREEN;
+                chess_init(now_ms);
                 break;
 
             default:
@@ -545,24 +613,193 @@ int main(void)
 }
 */
 
+
+// Pixel assembly startup: Core 0 draws; Core 1 plays the existing audio cues.
+// No images, extra framebuffer, floating-point math or new peripherals needed.
+#define BOOT_FRAME_US 33333u
+#define BOOT_DURATION_MS 2350u
+#define BOOT_REVEAL_MS 1900u
+#define BOOT_BG RGB565(20,12,29)
+#define BOOT_TITLE RGB565(255,235,245)
+#define BOOT_DIGITS RGB565(245,111,183)
+#define BOOT_DIM RGB565(110,43,91)
+
+typedef struct {
+    int16_t sx,sy,cx,cy,tx,ty;
+    uint16_t delay,duration;
+    uint8_t size;
+} BootPixel;
+
+static BootPixel boot_pixels[224];
+static unsigned boot_count;
+static const uint8_t boot_glyphs[15][7]={
+    {14,17,17,31,17,17,17}, /* A */
+    {0,0,22,25,17,17,17}, /* n */
+    {0,0,14,1,15,17,15}, /* a */
+    {12,4,4,4,4,4,14}, /* l */
+    {0,0,14,17,17,17,14}, /* o */
+    {0,0,15,17,15,1,14}, /* g */
+    {30,17,17,30,16,16,16}, /* P */
+    {12,4,4,4,4,4,14}, /* l */
+    {0,0,14,1,15,17,15}, /* a */
+    {0,0,17,17,15,1,14}, /* y */
+    {0,0,14,17,31,16,14}, /* e */
+    {0,0,22,25,16,16,16}, /* r */
+    {2,6,10,18,31,2,2}, /* 4 */
+    {14,17,1,2,4,8,31}, /* 2 */
+    {14,17,19,21,25,17,14}, /* 0 */
+};
+
+static uint32_t boot_hash(uint32_t n)
+{
+    n ^= n >> 16; n *= 0x7feb352du;
+    n ^= n >> 15; n *= 0x846ca68bu;
+    return n ^ (n >> 16);
+}
+
+static void boot_prepare(void)
+{
+    boot_count=0;
+    for(unsigned g=0;g<15;g++) {
+        int size=g<12?4:8;
+        int x0=g<12?(320-(12*6-1)*4)/2+(int)g*24:
+                   (320-(3*6-1)*8)/2+(int)(g-12)*48;
+        int y0=g<12?72:112;
+        for(int y=0;y<7;y++) for(int x=0;x<5;x++) {
+            if(!(boot_glyphs[g][y] & (1u<<(4-x)))) continue;
+            if(boot_count>=sizeof boot_pixels/sizeof boot_pixels[0]) return;
+            uint32_t h=boot_hash(boot_count+1729u);
+            BootPixel *p=&boot_pixels[boot_count++];
+            p->size=(uint8_t)size;
+            p->tx=(int16_t)(x0+x*size); p->ty=(int16_t)(y0+y*size);
+            p->sx=(int16_t)((h>>8)%320u); p->sy=(int16_t)((h>>18)%240u);
+            switch(h&3u) {
+                case 0:p->sx=-12;break;
+                case 1:p->sx=332;break;
+                case 2:p->sy=-12;break;
+                default:p->sy=252;break;
+            }
+            // Curved paths converge from all four edges.
+            p->cx=(int16_t)((p->sx+p->tx)/2+(int)((h>>3)%141u)-70);
+            p->cy=(int16_t)((p->sy+p->ty)/2+(int)((h>>12)%121u)-60);
+            p->delay=(uint16_t)((h>>5)%350u+(g<12?0u:240u));
+            p->duration=(uint16_t)(630u+(h>>16)%250u);
+        }
+    }
+}
+
+static int boot_lerp(int a,int b,int t)
+{
+    return a+(b-a)*t/1024;
+}
+
+static void boot_position(const BootPixel *p,uint32_t age,int *x,int *y)
+{
+    int t=age>=p->duration?1024:(int)(age*1024u/p->duration);
+    // Cubic ease-out; quadratic Bezier interpolation, entirely integer.
+    int left=1024-t;
+    t=1024-(int)((int32_t)left*left/1024*left/1024);
+    *x=boot_lerp(boot_lerp(p->sx,p->cx,t),boot_lerp(p->cx,p->tx,t),t);
+    *y=boot_lerp(boot_lerp(p->sy,p->cy,t),boot_lerp(p->cy,p->ty,t),t);
+}
+
+static void boot_draw(uint32_t ms)
+{
+    if(ms>=BOOT_REVEAL_MS) {
+        // Reveal the actual selector with a staggered 8x8 pixel dissolve.
+        draw_selector_frame();
+        uint32_t threshold=(ms-BOOT_REVEAL_MS)*256u/(BOOT_DURATION_MS-BOOT_REVEAL_MS);
+        for(int y=0;y<240;y+=8) for(int x=0;x<320;x+=8) {
+            uint32_t rank=boot_hash((uint32_t)(y*40+x/8)+830u)&255u;
+            if(rank>=threshold) lcd_fill_rect(x,y,8,8,BOOT_BG);
+        }
+        return;
+    }
+    lcd_clear(BOOT_BG);
+    // Fixed star field with a few moving glints, not a random redraw flicker.
+    for(unsigned i=0;i<42;i++) {
+        uint32_t h=boot_hash(i+984u);
+        int x=(int)((h>>8)%320u),y=(int)((h>>19)%240u);
+        lcd_fill_rect(x,y,1+(int)(h&1u),1,BOOT_DIM);
+    }
+    for(unsigned i=0;i<boot_count;i++) {
+        const BootPixel *p=&boot_pixels[i];
+        if(ms<p->delay) continue;
+        uint32_t age=ms-p->delay;
+        int x,y;
+        boot_position(p,age,&x,&y);
+        if(age<p->duration) {
+            int tail_x,tail_y;
+            boot_position(p,age>70u?age-70u:0u,&tail_x,&tail_y);
+            lcd_line(tail_x,tail_y,x,y,BOOT_DIM);
+            int size=2+(int)(age*p->size/p->duration)/2;
+            lcd_fill_rect(x,y,size,size,(i&3u)?BOOT_DIGITS:BOOT_TITLE);
+        } else {
+            lcd_fill_rect(p->tx,p->ty,p->size,p->size,p->size==4?BOOT_TITLE:BOOT_DIGITS);
+        }
+    }
+    if(ms>=1450u) {
+        // A brief, moving gleam across the assembled logo; no full-screen flash.
+        int sweep=(int)((ms-1450u)*340u/350u)-10;
+        if(ms<1800u) for(unsigned i=0;i<boot_count;i++) {
+            const BootPixel *p=&boot_pixels[i];
+            if(abs(p->tx-sweep)<12) lcd_fill_rect(p->tx,p->ty,p->size,p->size,0xffff);
+        }
+        menu_center_text(160,188,"PORTABLE GAMING SYSTEM",BOOT_TITLE,1);
+        menu_center_text(160,210,"POWERED BY RP2350",BOOT_DIM,1);
+    }
+    menu_center_text(160,22,"A N A L O G   /   D I G I T A L",BOOT_DIM,1);
+}
+
+static void boot_animation(void)
+{
+    boot_prepare();
+    // Prepare the real selector for the final dissolve, but don't launch it.
+    menuList=gameList; menuLength=NUM_GAMES; menuCurrentSelect=1;
+    haptics_menu=false;
+    // Use the existing debouncer to allow a deliberate press to skip the intro.
+    uint32_t irq=save_and_disable_interrupts();
+    lastPressed=0;
+    stable_buttons=raw_buttons=armed_buttons=0;
+    uint32_t now=(uint32_t)time_us_64();
+    for(unsigned i=0;i<5;i++) button_changed[i]=now;
+    buttons_enabled=true;
+    restore_interrupts(irq);
+    uint64_t start=time_us_64(), next=start;
+    bool chime=false;
+    for(;;) {
+        uint64_t now_us=time_us_64();
+        uint32_t ms=(uint32_t)((now_us-start)/1000u);
+        if(lastPressed||ms>=BOOT_DURATION_MS) break;
+        if(ms>=1450u&&!chime) {
+            audio_foosball_cue(AUDIO_FB_CONNECTED); // Existing ascending C/E/G SFX.
+            chime=true;
+        }
+        if(now_us>=next) {
+            boot_draw(ms);
+            lcd_update();
+            // Don't attempt to catch up with missed frames on a slower panel.
+            next=now_us+BOOT_FRAME_US;
+        }
+        lcd_pc_service();
+        tight_loop_contents();
+    }
+    // selectorMenu() clears any queued skip press and waits for release.
+}
+
 int main()
 {
     stdio_init_all();
     lcd_init();
     pb_init();
-    pb_irq_init();
     game_uart_init();
     analog_init();
-    game_timer_init();
     audio_init();
+    boot_animation();
+    game_timer_init();
 
-    //printf("Welcome to ");
-    sleep_ms(800);
-    //printf("HaithamPlayer420!\n");
-    sleep_ms(800);
-    //printf("Please select the game you wish to play today.\n");
-
-    // Initialize game selector
+    // Force the first selector frame to overwrite every startup pixel.
+    lcd_force_full_refresh();
     selectorMenu(gameList, NUM_GAMES);
 
     enum Screen previousScreen = screen;
@@ -607,12 +844,14 @@ int main()
                 if(button > 0)
                 selector_update(button);
 
-            if(analog.activated & (1u << 3))
+            if(screen==SELECTOR && button==0)
             {
-                if(analog.delta[3] > 0)
-                    selector_update(2);
-                else if(analog.delta[3] < 0)
-                    selector_update(1);
+                int dx=0,dy=0;
+                if(analog.activated & (1u << JOY_X_CHANNEL))
+                    dx=(analog.delta[JOY_X_CHANNEL]>0)-(analog.delta[JOY_X_CHANNEL]<0);
+                if(analog.activated & (1u << JOY_Y_CHANNEL))
+                    dy=(analog.delta[JOY_Y_CHANNEL]>0)-(analog.delta[JOY_Y_CHANNEL]<0);
+                if(dx||dy) selector_move_grid(dx,dy);
             }
             break;
 
@@ -661,6 +900,10 @@ int main()
                     screen = SELECTOR;
                     // Redraw your selector here if needed.
                 }
+                break;
+            case CHESS_MENU_SCREEN:
+                if (chess_update(now_ms))
+                    screen = SELECTOR;
                 break;
         }
 

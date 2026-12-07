@@ -15,4 +15,6 @@ typedef enum {
 void foosball_init(uint32_t now_ms);
 bool foosball_update(uint32_t now_ms);
 FoosballScreen foosball_screen(void);
+/* Draw the existing soccer ball at a requested radius. */
+void foosball_draw_icon(int cx, int cy, int radius);
 #endif
