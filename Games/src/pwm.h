@@ -85,4 +85,12 @@ void vibration_stop(void);
 /* Independent local preferences; configure from the game selector. */
 void vibration_set_preferences(bool idle_enabled,bool effects_enabled);
 
+/* Delivery Dash: continuously updated engine RPM/load and brake skid (0..255).
+ * Call on core 0; active=false fades both voices out. */
+#define PWM_DELIVERY_DRIVE_SFX 1
+void audio_delivery_set_drive(bool active, uint8_t rpm, uint8_t load, uint8_t brake);
+/* Short two-tone truck horn; core 0, non-blocking. */
+#define PWM_DELIVERY_HORN_SFX 1
+void audio_delivery_honk(void);
+
 #endif

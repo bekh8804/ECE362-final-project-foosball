@@ -67,6 +67,13 @@
 #define MENU_Y         38
 #define MENU_STEP_X    110
 #define MENU_STEP_Y    90
+
+// Game launch animation (target duration and maximum refresh rate).
+#define MENU_LAUNCH_MS       420u
+#define MENU_LAUNCH_FRAME_US 33333u
+#define MENU_LAUNCH_HOLD_MS  45u
+#define MENU_ICON_W          62
+#define MENU_ICON_H          52
 #define GAME_PERIOD_US 16667u
 #define GAME_DT        (GAME_PERIOD_US / 1000000.0f)
 
@@ -415,11 +422,15 @@ static void menu_center_text(int cx, int y, const char *text, uint16_t color, in
     lcd_draw_text(cx-(int)strlen(text)*6*scale/2,y,text,color,scale);
 }
 
+static const uint16_t menu_icon_fields[NUM_GAMES] = {
+    0x18C8, 0xAD75, 0x356B, 0x5A65
+};
+
 static void menu_icon(int i, int cx, int cy)
 {
     // Each icon has a colored field. Reuse the actual game drawing routines.
-    static const uint16_t fields[NUM_GAMES] = {0x18C8, 0xAD75, 0x356B, 0x5A65};
-    lcd_fill_rect(cx-31,cy-26,62,52,fields[i]);
+    lcd_fill_rect(cx-MENU_ICON_W/2,cy-MENU_ICON_H/2,
+                  MENU_ICON_W,MENU_ICON_H,menu_icon_fields[i]);
     switch(i) {
         case 0: draw_ship_icon(cx,cy+1,2,0x07FF); break;
         case 1: delivery_draw_icon(cx,cy); break;
@@ -468,6 +479,131 @@ static void draw_selector_frame(void)
     lcd_fill_rect(0,218,320,22,MENU_PANEL);
     menu_center_text(160,220,"JOY / BT1,2: MOVE  BT4: SELECT",MENU_INACTIVE,1);
     menu_center_text(160,230,"BT3: SETTINGS",MENU_INACTIVE,1);
+}
+
+// Optional LCD driver hook. Returns one RGB565 pixel from the draw buffer,
+// NOT from the physical LCD. Add the small driver helper to enable true zoom.
+// Weak linkage keeps this file compatible with the previous LCD drivers.
+extern uint16_t lcd_read_frame_pixel(int x, int y) __attribute__((weak));
+
+static uint16_t launch_icon[MENU_ICON_H][MENU_ICON_W];
+
+static int launch_lerp(int a, int b, int t)
+{
+    return a + (b-a)*t/1024;
+}
+
+// Nearest-neighbor scaling: merge adjacent pixels of the same color into
+// rectangles to reduce draw calls (especially for large solid backgrounds).
+static void launch_draw_scaled(int x, int y, int w, int h)
+{
+    for (int sy=0; sy<MENU_ICON_H; sy++) {
+        int top = y + sy*h/MENU_ICON_H;
+        int bottom = y + (sy+1)*h/MENU_ICON_H;
+        for (int sx=0; sx<MENU_ICON_W;) {
+            uint16_t color = launch_icon[sy][sx];
+            int end = sx+1;
+            while (end<MENU_ICON_W && launch_icon[sy][end]==color)
+                end++;
+            int left = x + sx*w/MENU_ICON_W;
+            int right = x + end*w/MENU_ICON_W;
+            lcd_fill_rect(left,top,right-left,bottom-top,color);
+            sx=end;
+        }
+    }
+}
+
+static void launch_draw_frame(int i, int t, bool captured)
+{
+    // Start at the actual icon's position and expand to all four LCD edges.
+    int x0 = MENU_X+(i%2)*MENU_STEP_X+MENU_TILE/2-MENU_ICON_W/2;
+    int y0 = MENU_Y+(i/2)*MENU_STEP_Y+32-MENU_ICON_H/2;
+    int x = launch_lerp(x0,0,t);
+    int y = launch_lerp(y0,0,t);
+    int right = launch_lerp(x0+MENU_ICON_W,320,t);
+    int bottom = launch_lerp(y0+MENU_ICON_H,240,t);
+    int w = right-x, h = bottom-y;
+
+    if (t<1024) {
+        draw_selector_frame();
+        // Remove the old icon before drawing its moving/scaling copy.
+        lcd_fill_rect(x0,y0,MENU_ICON_W,MENU_ICON_H,MENU_SELECTED);
+    }
+
+    if (captured) {
+        launch_draw_scaled(x,y,w,h);
+    } else {
+        // Older drivers without framebuffer readback still get a launch
+        // transition; the two icons with scale arguments also grow.
+        lcd_fill_rect(x,y,w,h,menu_icon_fields[i]);
+        int cx=x+w/2, cy=y+h/2;
+        switch (i) {
+            case 0: draw_ship_icon(cx,cy+1,2*h/MENU_ICON_H,0x07FF); break;
+            case 1: delivery_draw_icon(cx,cy); break;
+            case 2: foosball_draw_icon(cx,cy,23*h/MENU_ICON_H); break;
+            case 3: chess_draw_icon(cx,cy); break;
+        }
+    }
+}
+
+static void menu_launch_animation(int i)
+{
+    // Ignore button events during the transition. IRQ-driven audio and
+    // analog sampling continue; this animation runs only on the main core.
+    uint32_t irq = save_and_disable_interrupts();
+    buttons_enabled = false;
+    lastPressed = 0;
+    restore_interrupts(irq);
+
+    bool captured = lcd_read_frame_pixel != NULL;
+    if (captured) {
+        int x0=MENU_X+(i%2)*MENU_STEP_X+MENU_TILE/2-MENU_ICON_W/2;
+        int y0=MENU_Y+(i/2)*MENU_STEP_Y+32-MENU_ICON_H/2;
+        // The selector is already drawn; capture only the selected icon.
+        for (int y=0;y<MENU_ICON_H;y++)
+            for (int x=0;x<MENU_ICON_W;x++)
+                launch_icon[y][x]=lcd_read_frame_pixel(x0+x,y0+y);
+    }
+
+    uint64_t start = time_us_64();
+    uint64_t next = start;
+    for (;;) {
+        uint64_t now = time_us_64();
+        uint64_t age = now-start;
+        if (age >= MENU_LAUNCH_MS*1000u) break;
+
+        if (now >= next) {
+            int t = (int)(age*1024u/(MENU_LAUNCH_MS*1000u));
+            // Cubic ease-out: expand quickly, then settle into fullscreen.
+            int remaining = 1024-t;
+            t = 1024 - remaining*remaining/1024*remaining/1024;
+            launch_draw_frame(i,t,captured);
+            lcd_update();
+            // Slow SPI panels skip missed frames instead of catching up.
+            next = now+MENU_LAUNCH_FRAME_US;
+        }
+        lcd_pc_service();
+        tight_loop_contents();
+    }
+
+    // Always render the exact fullscreen endpoint, even on slow displays.
+    launch_draw_frame(i,1024,captured);
+    lcd_update();
+    uint64_t hold_until=time_us_64()+MENU_LAUNCH_HOLD_MS*1000u;
+    while (time_us_64()<hold_until) {
+        lcd_pc_service();
+        tight_loop_contents();
+    }
+
+    // Re-arm only on release so the launch press cannot enter the game menu.
+    irq = save_and_disable_interrupts();
+    lastPressed=0;
+    stable_buttons=raw_buttons=armed_buttons=0;
+    uint32_t now=(uint32_t)time_us_64();
+    for (unsigned b=0;b<5;b++) button_changed[b]=now;
+    analogEventMask=analogReleaseMask=0;
+    buttons_enabled=true;
+    restore_interrupts(irq);
 }
 
 void printMenu()
@@ -547,6 +683,11 @@ void selector_update(int button)
     }
     else if(button == 4 || button == 5)
     {
+        if (menuCurrentSelect<1 || menuCurrentSelect>NUM_GAMES ||
+            menuCurrentSelect>menuLength) return;
+
+        menu_launch_animation(menuCurrentSelect-1);
+        // Timestamp AFTER animation so game timers start at the right time.
         uint32_t now_ms = (uint32_t)(time_us_64() / 1000);
         switch(menuCurrentSelect)
         {

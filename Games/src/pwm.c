@@ -26,6 +26,10 @@ void audio_play_explosion(uint8_t size) { (void)size; }
 void audio_play_hit(void) {}
 void audio_play_death(void) {}
 void audio_set_charge(bool active, uint8_t amount) { (void)active; (void)amount; }
+void audio_delivery_set_drive(bool active, uint8_t rpm, uint8_t load, uint8_t brake)
+{ (void)active; (void)rpm; (void)load; (void)brake; }
+
+void audio_delivery_honk(void) {}
 void audio_music_start_asteroid(void) {}
 void audio_music_stop(void) {}
 void audio_music_set_enabled(bool enabled) { (void)enabled; }
@@ -277,6 +281,20 @@ void vibration_stop(void)
 #ifndef MASTER_VOLUME
 #define MASTER_VOLUME 200  /* percent; override with -DMASTER_VOLUME=200 */
 #endif
+/* Independent mix buses, relative to the original per-voice gains.
+ * MASTER_VOLUME still controls the overall speaker output. */
+#ifndef MUSIC_VOLUME
+#define MUSIC_VOLUME 45
+#endif
+#ifndef SFX_VOLUME
+#define SFX_VOLUME 135
+#endif
+#ifndef HORN_VOLUME
+#define HORN_VOLUME 200
+#endif
+#ifndef HORN_MUSIC_VOLUME
+#define HORN_MUSIC_VOLUME 20
+#endif
 #define PHASE_PER_HZ 171799u /* round(2^32 / 25000), < 2 ppm error */
 
 /* Stored in flash; copied to SRAM before the first audio IRQ. */
@@ -422,6 +440,21 @@ static _Atomic uint32_t charge_cmd; /* 0 = off, 1..256 = active amount + 1 */
 static uint32_t seen_shot, seen_explosion, seen_damage, seen_music;
 static uint32_t seen_fb_kick, seen_fb_bounce, seen_fb_cue;
 static Voice lead, bass, charge_voice;
+
+/* Dedicated Delivery Dash voices: no changes to music or vibration. */
+static _Atomic uint32_t delivery_drive_cmd;
+static Voice delivery_engine, delivery_skid;
+static _Atomic uint32_t delivery_horn_cmd;
+static uint32_t seen_delivery_horn;
+static uint16_t delivery_horn_ms;
+static Voice delivery_horn_low, delivery_horn_high;
+void audio_delivery_set_drive(bool active, uint8_t rpm, uint8_t load, uint8_t brake)
+{
+    uint32_t cmd = active ? (0x01000000u | (uint32_t)rpm |
+                    ((uint32_t)load << 8) | ((uint32_t)brake << 16)) : 0u;
+    atomic_store_explicit(&delivery_drive_cmd, cmd, memory_order_release);
+}
+
 static Effect fb_kick, fb_bounce, fb_cue;
 static uint8_t cue_id, cue_index;
 static bool cue_active;
@@ -429,6 +462,7 @@ static uint16_t cue_ms;
 static uint8_t music_track;
 static Effect shot, explosion, damage, drum, music_hat;
 static bool music_on;
+static int music_mix_gain = MUSIC_VOLUME;
 static uint8_t bar, beat, control_count;
 static uint16_t music_ms;
 static uint audio_slice, audio_channel;
@@ -443,6 +477,7 @@ static void publish(_Atomic uint32_t *mailbox, uint8_t payload)
     atomic_store_explicit(mailbox, next, memory_order_release);
 }
 
+void audio_delivery_honk(void) { publish(&delivery_horn_cmd, 1u); }
 void audio_play_shot(uint8_t amount) { publish(&shot_cmd, amount); }
 void audio_play_explosion(uint8_t size) { publish(&explosion_cmd, size); }
 void audio_play_hit(void) { publish(&damage_cmd, 0); }
@@ -655,8 +690,58 @@ static void music_tick(void)
     }
 }
 
+static void delivery_drive_tick(void)
+{
+    uint32_t cmd = atomic_load_explicit(&delivery_drive_cmd, memory_order_acquire);
+    uint32_t horn = atomic_load_explicit(&delivery_horn_cmd, memory_order_acquire);
+    if (!(cmd & 0x01000000u)) {
+        delivery_engine.target = delivery_skid.target = 0;
+        delivery_horn_low.target = delivery_horn_high.target = 0;
+        delivery_horn_ms = 0;
+        seen_delivery_horn = horn;
+        return;
+    }
+    if (horn != seen_delivery_horn) {
+        seen_delivery_horn = horn;
+        delivery_horn_ms = 320u;
+        delivery_horn_low.wave = PULSE25_4BIT;
+        delivery_horn_low.step = hz_step(185u);
+        delivery_horn_high.wave = TRIANGLE;
+        delivery_horn_high.step = hz_step(247u);
+    }
+    if (delivery_horn_ms) {
+        /* Two low notes with a brief tail, independent of music and engine. */
+        unsigned envelope = delivery_horn_ms < 45u ? delivery_horn_ms : 45u;
+        delivery_horn_low.target = (uint8_t)(30u * envelope / 45u);
+        delivery_horn_high.target = (uint8_t)(20u * envelope / 45u);
+        --delivery_horn_ms;
+    } else delivery_horn_low.target = delivery_horn_high.target = 0;
+    unsigned rpm = cmd & 255u, load = (cmd >> 8) & 255u, brake = (cmd >> 16) & 255u;
+    /* Low engine note rises with RPM. Gear changes alter RPM without
+     * restarting the oscillator. The existing mixer slews gains. */
+    delivery_engine.wave = TRIANGLE;
+    delivery_engine.step = hz_step(90u + 300u * rpm / 255u);
+    delivery_engine.target = (uint8_t)(5u + 13u * load / 255u + 5u * rpm / 255u);
+    delivery_skid.wave = NOISE;
+    delivery_skid.step = hz_step(170u + 250u * brake / 255u);
+    delivery_skid.target = (uint8_t)(24u * brake / 255u);
+}
+
 static void control_tick(void)
 {
+    delivery_drive_tick();
+    /* Duck only the music bus, with a quick attack and a gentler release.
+     * The horn is independent of the background-music preference. */
+    int target = MUSIC_VOLUME;
+    if ((delivery_horn_ms || delivery_horn_low.gain || delivery_horn_high.gain) &&
+        HORN_MUSIC_VOLUME < target)
+        target = HORN_MUSIC_VOLUME;
+    if (music_mix_gain > target) {
+        music_mix_gain -= 5;
+        if (music_mix_gain < target) music_mix_gain = target;
+    } else if (music_mix_gain < target) {
+        ++music_mix_gain;
+    }
     uint32_t cmd = atomic_load_explicit(&music_cmd, memory_order_acquire);
     if (cmd != seen_music) {
         seen_music = cmd;
@@ -771,21 +856,42 @@ static void control_tick(void)
     tick_effect(&music_hat);
 }
 
+/* Add a lower-priority bus without exceeding the signed PWM range.
+ * Reserve headroom for the horn first, then other SFX, then music. */
+static inline int mix_add(int base, int extra)
+{
+    int sum = base + extra;
+    if (sum < -PWM_CENTER) return -PWM_CENTER;
+    if (sum > (int)PWM_TOP - PWM_CENTER) return (int)PWM_TOP - PWM_CENTER;
+    return sum;
+}
+
 /* SDK calls this from a hardware alarm IRQ on core 1, every 40 us.
  * Audio control is updated only every 25 samples; the fast path is
- * twelve table lookups, phase additions, gains and a single CC write. */
+ * up to sixteen table lookups, phase additions, gains and a single CC write. */
 static bool __not_in_flash_func(audio_sample_irq)(repeating_timer_t *timer)
 {
     (void)timer;
     if (control_count == 0) control_tick();
     if (++control_count == CONTROL_DIV) control_count = 0;
-    int mixed = voice_sample(&lead) + voice_sample(&bass) +
-                voice_sample(&drum.v) + voice_sample(&shot.v) +
-                voice_sample(&explosion.v) + voice_sample(&damage.v) +
-                voice_sample(&charge_voice) + voice_sample(&fb_kick.v) +
-                voice_sample(&fb_bounce.v) + voice_sample(&fb_cue.v) +
-                voice_sample(&music_hat.v) + voice_sample(&countdown_voice);
-    mixed = mixed * MASTER_VOLUME / 100;
+    /* Music percussion belongs to the music bus, not the SFX bus. */
+    int music = voice_sample(&lead) + voice_sample(&bass) +
+                voice_sample(&drum.v) + voice_sample(&music_hat.v);
+    int sfx = voice_sample(&shot.v) + voice_sample(&explosion.v) +
+              voice_sample(&damage.v) + voice_sample(&charge_voice) +
+              voice_sample(&fb_kick.v) + voice_sample(&fb_bounce.v) +
+              voice_sample(&fb_cue.v) + voice_sample(&countdown_voice) +
+              voice_sample(&delivery_engine) + voice_sample(&delivery_skid);
+    int horn = voice_sample(&delivery_horn_low) + voice_sample(&delivery_horn_high);
+
+    /* Apply master gain before allocating headroom. All samples and gains
+     * are signed here, preserving the negative half of each waveform. */
+    horn = horn * HORN_VOLUME * MASTER_VOLUME / 10000;
+    sfx = sfx * SFX_VOLUME * MASTER_VOLUME / 10000;
+    music = music * music_mix_gain * MASTER_VOLUME / 10000;
+    int mixed = mix_add(0, horn);
+    mixed = mix_add(mixed, sfx);
+    mixed = mix_add(mixed, music);
     int cc = PWM_CENTER + mixed;
     if (cc < 0) cc = 0;
     if (cc > (int)PWM_TOP) cc = PWM_TOP;
