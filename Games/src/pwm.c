@@ -31,6 +31,8 @@ void audio_delivery_set_drive(bool active, uint8_t rpm, uint8_t load, uint8_t br
 
 void audio_delivery_honk(void) {}
 void audio_music_start_asteroid(void) {}
+void audio_music_start_selector(void) {}
+void audio_music_start_asteroid_menu(void) {}
 void audio_music_stop(void) {}
 void audio_music_set_enabled(bool enabled) { (void)enabled; }
 void audio_music_start_foosball(void) {}
@@ -389,17 +391,41 @@ static const uint32_t note_steps_rom[96] = {
 #include "music_asteroid.h"
 #include "music_foosball.h"
 #include "music_delivery.h"
+#include "music_selector.h"
 
 /* SRAM copies are sized from their ROM data, not hard-coded bar counts. */
 static uint8_t asteroid_patterns[sizeof asteroid_patterns_rom / sizeof asteroid_patterns_rom[0]][16][2];
 static uint8_t asteroid_order[sizeof asteroid_order_rom];
+static uint8_t asteroid_menu_order[sizeof asteroid_menu_order_rom];
 static uint8_t foosball_patterns[sizeof foosball_patterns_rom / sizeof foosball_patterns_rom[0]][16][2];
 static uint8_t foosball_order[sizeof foosball_order_rom];
 static uint8_t delivery_patterns[sizeof delivery_patterns_rom / sizeof delivery_patterns_rom[0]][16][2];
 static uint8_t delivery_order[sizeof delivery_order_rom];
-static int8_t waves[6][256];
+static uint8_t selector_patterns[sizeof selector_patterns_rom / sizeof selector_patterns_rom[0]][16][2];
+static uint8_t selector_order[sizeof selector_order_rom];
+/* Brass-like wavetable: six harmonics, stored in flash and copied to SRAM. */
+static const int8_t trumpet_rom[256] = {
+    0, 17, 17, 34, 51, 68, 68, 85, 85, 102, 102, 102, 119, 119, 119, 119,
+    119, 119, 119, 119, 102, 102, 102, 85, 85, 68, 68, 68, 51, 51, 51, 34,
+    34, 34, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17,
+    17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 0, 0, 0,
+    0, 0, 0, -17, -17, -17, -17, -17, -17, -17, -17, -17, -17, -17, -17, -17,
+    0, 0, 0, 0, 17, 17, 17, 17, 34, 34, 34, 34, 51, 51, 51, 51,
+    51, 51, 51, 51, 51, 51, 51, 51, 34, 34, 34, 34, 17, 17, 17, 17,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, -17, -17, -17, -17, -34, -34, -34, -34, -51, -51, -51, -51, -51, -51, -51,
+    -51, -51, -51, -51, -51, -34, -34, -34, -34, -17, -17, -17, -17, 0, 0, 0,
+    0, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 0, 0,
+    0, 0, 0, 0, -17, -17, -17, -17, -17, -17, -17, -17, -17, -17, -17, -17,
+    -17, -17, -17, -17, -17, -17, -17, -17, -17, -17, -17, -17, -17, -17, -17, -34,
+    -34, -34, -51, -51, -51, -68, -68, -68, -85, -85, -102, -102, -102, -119, -119, -119,
+    -119, -119, -119, -119, -119, -102, -102, -102, -85, -85, -68, -68, -51, -34, -17, -17,
+};
+
+static int8_t waves[8][256];
 static uint32_t note_steps[96];
-enum { SINE, TRIANGLE, PULSE, NOISE, PULSE25_4BIT, PULSE50_4BIT };
+enum { SINE, TRIANGLE, PULSE, NOISE, PULSE25_4BIT, PULSE50_4BIT, TRUMPET, SELECTOR_PULSE };
 
 /* Dedicated retro instruments. Keep existing effect and Foosball tables intact.
  * Bipolar 4-bit duty-cycle waves, scaled to the signed 8-bit mixer range.
@@ -496,6 +522,8 @@ static void music_request(uint8_t track)
     if (background_music_enabled) publish(&music_cmd, track);
 }
 void audio_music_start_asteroid(void) { music_request(1); }
+void audio_music_start_selector(void) { music_request(5); }
+void audio_music_start_asteroid_menu(void) { music_request(4); }
 void audio_music_stop(void) { publish(&music_cmd, 0); }
 void audio_music_start_foosball(void) { music_request(2); }
 void audio_music_start_delivery(void) { music_request(3); }
@@ -600,14 +628,29 @@ static void music_tick(void)
 {
     if (!music_on) return;
 
+    bool selector = music_track == 5;
     bool fb = music_track == 2;
     bool delivery = music_track == 3;
+    bool asteroid_menu = music_track == 4;
+    bool asteroid_game = music_track == 1;
+    bool trumpet = asteroid_menu || (asteroid_game && bar >= ASTEROID_SOLO_START_BAR);
+    bool lead_only = asteroid_game && bar < ASTEROID_DRUM_START_BAR;
+    bool drumstep = asteroid_game && bar >= ASTEROID_DRUM_START_BAR;
     const uint8_t (*song_patterns)[16][2];
     const uint8_t *song_order;
     unsigned order_length;
     uint16_t step_ms;
 
-    if (delivery)
+    if (selector)
+    {
+        song_patterns = selector_patterns;
+        song_order = selector_order;
+        order_length = sizeof selector_order;
+        /* 15000/130 ms = 115 + 5/13; distribute fractional milliseconds. */
+        unsigned step_index = (unsigned)bar * 16u + beat;
+        step_ms = SELECTOR_STEP_MS + ((step_index * 5u) % 13u >= 8u);
+    }
+    else if (delivery)
     {
         song_patterns = delivery_patterns;
         song_order = delivery_order;
@@ -624,18 +667,45 @@ static void music_tick(void)
     else
     {
         song_patterns = asteroid_patterns;
-        song_order = asteroid_order;
-        order_length = sizeof asteroid_order;
+        song_order = asteroid_menu ? asteroid_menu_order : asteroid_order;
+        order_length = asteroid_menu ? sizeof asteroid_menu_order : sizeof asteroid_order;
         step_ms = ASTEROID_REMIX_STEP_MS;
     }
+
+    unsigned bar_steps = selector && bar == order_length - 1u
+                         ? SELECTOR_LAST_BAR_STEPS : 16u;
 
     if (music_ms == 0)
     {
         const uint8_t *notes = song_patterns[song_order[bar]][beat];
-        set_note(&lead, notes[0], fb ? TRIANGLE : PULSE25_4BIT, fb ? 47 : (delivery ? 43 : 35));
-        set_note(&bass, notes[1], (fb || delivery) ? TRIANGLE : PULSE50_4BIT, fb ? 35 : (delivery ? 37 : 25));
+        if (selector)
+        {
+            set_note(&lead, notes[0], SELECTOR_PULSE, 40);
+            set_note(&bass, notes[1], TRIANGLE, 30);
+        }
+        else if (trumpet)
+        {
+            set_note(&lead, notes[0], TRUMPET, 49);
+            set_note(&bass, notes[1], PULSE50_4BIT, 25);
+        }
+        else
+        {
+            set_note(&lead, notes[0], fb ? TRIANGLE : PULSE25_4BIT, fb ? 47 : (delivery ? 43 : 35));
+            set_note(&bass, lead_only ? 0 : notes[1],
+                     (fb || delivery) ? TRIANGLE : PULSE50_4BIT, fb ? 35 : (delivery ? 37 : 25));
+        }
 
-        if (fb)
+        if (selector)
+        {
+            /* Quiet kick, snare and hats from the Peaceful Arcade preview. */
+            if (beat == 0 || beat == 8)
+                start_effect(&drum, SINE, 150, 51, 90, 9);
+            else if (beat == 4 || beat == 12)
+                start_effect(&drum, NOISE, 115, 80, 55, 5);
+            if ((beat & 1u) == 0)
+                start_effect(&music_hat, NOISE, 190, 125, 18, 2);
+        }
+        else if (fb)
         {
             /* Preserve Kickoff Club's existing drum pattern. */
             if ((beat & 3u) == 0)
@@ -654,35 +724,38 @@ static void music_tick(void)
             if ((beat & 1u) == 0)
                 start_effect(&music_hat, NOISE, 160, 100, 22, 10);
         }
-        else
+        else if (drumstep)
         {
-            /* Hyperdrive: driving kick, backbeat snare and separate hi-hat. */
-            if ((beat & 3u) == 0)
-            {
-                if ((beat & 7u) == 0)
-                    start_effect(&drum, SINE, 165, 42, 85, 28);
-                else
-                    start_effect(&drum, NOISE, 100, 50, 80, 23);
-            }
-            if ((beat & 1u) == 0)
-                start_effect(&music_hat, NOISE, 145, 100, 24, 9);
+            /* Half-time drumstep: punchy kick, snare on beat 3,
+             * syncopated pickup kicks, eighth-note hats and turnaround fill. */
+            if (beat == 8)
+                start_effect(&drum, NOISE, 120, 55, 95, 45);
+            else if (beat == 0 || beat == 3 || beat == 6 || beat == 11 ||
+                     (beat == 14 && (bar & 1u)))
+                start_effect(&drum, SINE, 190, 38, 95, 48);
+            if ((beat & 1u) == 0 || (beat >= 13 && (bar & 3u) == 3u))
+                start_effect(&music_hat, NOISE, 180, 100, 28, beat & 1u ? 12 : 16);
         }
     }
 
     /* Sustain (255) holds the previous pitch across tracker steps. */
     if (music_ms == step_ms - 13u)
     {
-        uint8_t next_beat = (beat + 1u) & 15u;
+        uint8_t next_beat = (beat + 1u >= bar_steps) ? 0u : beat + 1u;
         unsigned next_bar = next_beat ? bar : (bar + 1u) % order_length;
         const uint8_t *next = song_patterns[song_order[next_bar]][next_beat];
-        if (next[0] != 255u) lead.target = 0;
-        if (next[1] != 255u) bass.target = 0;
+        /* B is legato: no gap between distinct pitches, but still
+         * release rests and the last note before returning to A. */
+        bool legato = selector && bar >= SELECTOR_LEGATO_BAR &&
+                      next_bar >= SELECTOR_LEGATO_BAR;
+        if (next[0] != 255u && (!legato || next[0] == 0)) lead.target = 0;
+        if (next[1] != 255u && (!legato || next[1] == 0)) bass.target = 0;
     }
 
     if (++music_ms >= step_ms)
     {
         music_ms = 0;
-        if (++beat >= 16u)
+        if (++beat >= bar_steps)
         {
             beat = 0;
             bar = (bar + 1u) % order_length;
@@ -907,14 +980,19 @@ void audio_core1_init(void)
     memcpy(waves[TRIANGLE], triangle_rom, sizeof triangle_rom);
     memcpy(waves[PULSE], pulse_rom, sizeof pulse_rom);
     memcpy(waves[NOISE], noise_rom, sizeof noise_rom);
+    memcpy(waves[TRUMPET], trumpet_rom, sizeof trumpet_rom);
+    memcpy(waves[SELECTOR_PULSE], selector_pulse_rom, sizeof selector_pulse_rom);
     memcpy(note_steps, note_steps_rom, sizeof note_steps);
     init_retro_waves();
     memcpy(asteroid_patterns, asteroid_patterns_rom, sizeof asteroid_patterns);
     memcpy(asteroid_order, asteroid_order_rom, sizeof asteroid_order);
+    memcpy(asteroid_menu_order, asteroid_menu_order_rom, sizeof asteroid_menu_order);
     memcpy(foosball_patterns, foosball_patterns_rom, sizeof foosball_patterns);
     memcpy(foosball_order, foosball_order_rom, sizeof foosball_order);
     memcpy(delivery_patterns, delivery_patterns_rom, sizeof delivery_patterns);
     memcpy(delivery_order, delivery_order_rom, sizeof delivery_order);
+    memcpy(selector_patterns, selector_patterns_rom, sizeof selector_patterns);
+    memcpy(selector_order, selector_order_rom, sizeof selector_order);
     audio_slice = pwm_gpio_to_slice_num(AUDIO_PIN);
     audio_channel = pwm_gpio_to_channel(AUDIO_PIN);
     pwm_config cfg = pwm_get_default_config();

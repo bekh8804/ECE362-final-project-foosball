@@ -9,6 +9,7 @@
 #include "screen.h"
 #include "input.h"
 #include "pwm.h"
+#include "pico/time.h"
 
 
 
@@ -160,6 +161,46 @@ static bool charging = false;
 static int wave = 1;
 static float waveTimer = 0.0f;
 static bool waveComplete = false;
+
+// First gameplay frame must not integrate elapsed time from the menu.
+static bool firstGameFrame = true;
+
+// Asteroid owns its simulation clock; main.c's dt is intentionally ignored.
+// 30 Hz for this diagnostic build; 60 Hz is also supported.
+#ifndef ASTEROID_TICK_HZ
+#define ASTEROID_TICK_HZ 30u
+#endif
+#define ASTEROID_TICK_US (1000000u / ASTEROID_TICK_HZ)
+#define ASTEROID_FIXED_DT (1.0f / (float)ASTEROID_TICK_HZ)
+_Static_assert(ASTEROID_TICK_HZ > 0 && ASTEROID_TICK_HZ <= 1000,
+               "Invalid Asteroid tick rate");
+
+// Set to 1 to freeze the initial scene; BT2 advances exactly one update.
+// BT3 still exits. No overlay, and no timer-driven physics in this mode.
+#ifndef ASTEROID_SINGLE_STEP
+#define ASTEROID_SINGLE_STEP 0
+#endif
+static uint64_t lastAsteroidTickUs;
+
+#ifndef ASTEROID_DEBUG
+#define ASTEROID_DEBUG 0
+#endif
+
+// Check the IEEE-754 binary32 exponent explicitly; works even if the build
+// enables fast-math (which can optimize away isfinite()).
+#if ASTEROID_DEBUG
+static bool asteroid_finite(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
+
+static float debugRawDt, debugUsedDt, debugStartX, debugStartY;
+static float debugRockX, debugRockY;
+static unsigned debugBadDt;
+static unsigned debugFrames;
+#endif
 
 // Asteroid-specific haptic intensity and duration. PWM driver lives in pwm.c.
 static void vibration_charged_shot(VibrationEvent event, float charge)
@@ -399,6 +440,8 @@ void asteroid_init()
 {
     vibration_init();
     vibration_stop();
+    audio_set_charge(false, 0);
+    audio_music_start_asteroid_menu();
     screen = ASTEROID_MENU;
     //printf("You are playing Asteroid\n");
 
@@ -1042,7 +1085,15 @@ void asteroid_game_init()
     charging = false;
 
     wave = 1;
+    firstGameFrame = true;
     start_wave();
+#if ASTEROID_DEBUG
+    debugStartX = player.x;
+    debugStartY = player.y;
+    debugRockX = asteroids[0].x;
+    debugRockY = asteroids[0].y;
+    debugBadDt = debugFrames = 0;
+#endif
     audio_set_charge(false, 0);
     audio_music_start_asteroid();
 }
@@ -1103,6 +1154,46 @@ void asteroid_game_update(int button, AnalogInput analog, float dt)
         asteroid_init();
         return; // No more collisions or motor effects after leaving the game.
     }
+
+    // Draw freshly initialized objects BEFORE any input or physics.
+    // If they're already at the corner, timestep cannot be the cause.
+    if (firstGameFrame)
+    {
+        firstGameFrame = false;
+        lcd_clear(GAME_BG);
+        draw_asteroids();
+        draw_hud();
+        draw_ship(player.x, player.y, player.theta, 0.0f, SHIP_COLOR);
+        lcd_update();
+        lastAsteroidTickUs = time_us_64();
+        return;
+    }
+
+#if ASTEROID_SINGLE_STEP
+    if (button != 2 && button != 4)
+        return;
+#else
+    // Wait on the hardware clock even if main calls us at full speed.
+    // Never run catch-up steps after a slow LCD transfer.
+    uint64_t elapsed = time_us_64() - lastAsteroidTickUs;
+    while (elapsed < ASTEROID_TICK_US)
+    {
+        sleep_us(ASTEROID_TICK_US - elapsed);
+        elapsed = time_us_64() - lastAsteroidTickUs;
+    }
+    lastAsteroidTickUs = time_us_64();
+#endif
+
+#if ASTEROID_DEBUG
+    debugRawDt = dt;
+    debugFrames++;
+    if (!asteroid_finite(dt) || dt < 0.0f || dt > 0.05f)
+        debugBadDt++;
+#endif
+    dt = ASTEROID_FIXED_DT;
+#if ASTEROID_DEBUG
+    debugUsedDt = dt;
+#endif
 
     float thrust = analog.delta[POT2_CHANNEL] / 4095.0f;
 
@@ -1243,6 +1334,30 @@ void asteroid_game_update(int button, AnalogInput analog, float dt)
 
     // Wave Intermission
     draw_wave_overlay();
+
+#if ASTEROID_DEBUG
+    // Show integer coordinates to avoid relying on printf float support.
+    char debugText[48];
+    int px = asteroid_finite(player.x) && fabsf(player.x) < 10000.0f ? (int)player.x : -9999;
+    int py = asteroid_finite(player.y) && fabsf(player.y) < 10000.0f ? (int)player.y : -9999;
+    int ax = asteroid_finite(asteroids[0].x) && fabsf(asteroids[0].x) < 10000.0f ? (int)asteroids[0].x : -9999;
+    int ay = asteroid_finite(asteroids[0].y) && fabsf(asteroids[0].y) < 10000.0f ? (int)asteroids[0].y : -9999;
+    int rawMs = asteroid_finite(debugRawDt) && fabsf(debugRawDt) < 1000.0f ? (int)(debugRawDt * 1000.0f) : -9999;
+    lcd_fill_rect(0, 170, LCD_WIDTH, 70, 0x0000);
+    snprintf(debugText, sizeof debugText, "INIT P:%d,%d R:%d,%d",
+             (int)debugStartX, (int)debugStartY, (int)debugRockX, (int)debugRockY);
+    lcd_draw_text(2, 172, debugText, 0xFFFF, 1);
+    snprintf(debugText, sizeof debugText, "NOW  P:%d,%d R:%d,%d", px, py, ax, ay);
+    lcd_draw_text(2, 188, debugText, 0xFFFF, 1);
+    snprintf(debugText, sizeof debugText, "DT:%d/%d ms BAD:%u", rawMs, (int)(debugUsedDt*1000.0f), debugBadDt);
+    lcd_draw_text(2, 204, debugText, 0xFFFF, 1);
+    snprintf(debugText, sizeof debugText, "FRAME:%u", debugFrames);
+    lcd_draw_text(2, 220, debugText, 0xFFFF, 1);
+    // Green mark at the fixed center; red mark at the actual ship position.
+    lcd_fill_rect(158, 118, 5, 5, 0x07E0);
+    if (px >= 0 && px < LCD_WIDTH - 2 && py >= 0 && py < LCD_HEIGHT - 2)
+        lcd_fill_rect(px, py, 3, 3, 0xF800);
+#endif
 
     lcd_update();
 }

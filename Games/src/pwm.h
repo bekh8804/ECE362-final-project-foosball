@@ -20,6 +20,10 @@ void audio_play_hit(void);
 void audio_play_death(void);
 void audio_set_charge(bool active, uint8_t amount);
 void audio_music_start_asteroid(void);
+/* Loop the main game selector soundtrack. */
+void audio_music_start_selector(void);
+/* Loop the trumpet theme in the Asteroid menu. */
+void audio_music_start_asteroid_menu(void);
 void audio_music_stop(void);
 /* Core 0 preference: music only; sound effects remain enabled. */
 void audio_music_set_enabled(bool enabled);

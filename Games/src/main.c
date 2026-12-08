@@ -639,6 +639,7 @@ void selectorMenu(const char **list, int listLength)
     menuCurrentSelect = 1;
     haptics_menu=false;
 
+    audio_music_start_selector();
     printMenu();
 
     // Discard boot/previous-game events; arm buttons only after release.
@@ -662,6 +663,7 @@ void selector_update(int button)
         else if(button==4) {
             background_music_enabled=!background_music_enabled;
             audio_music_set_enabled(background_music_enabled);
+            if (background_music_enabled) audio_music_start_selector();
         }
         else if(button==3||button==5) haptics_menu=false;
         else return;
@@ -687,6 +689,7 @@ void selector_update(int button)
             menuCurrentSelect>menuLength) return;
 
         menu_launch_animation(menuCurrentSelect-1);
+        audio_music_stop(); // Let the selected game choose its own music.
         // Timestamp AFTER animation so game timers start at the right time.
         uint32_t now_ms = (uint32_t)(time_us_64() / 1000);
         switch(menuCurrentSelect)
